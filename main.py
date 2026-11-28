@@ -14,19 +14,22 @@ class Battlefield:
     def __init__(self, root):
         self.root = root
         self.root.title("rts")
-        self.root.resizable(False, False)
+        self.fullscreen = True
+        self.width = root.winfo_screenwidth()
+        self.height = root.winfo_screenheight()
+        self.root.resizable(True, True)
 
         self.canvas = tk.Canvas(
             root,
-            width=WINDOW_WIDTH,
-            height=WINDOW_HEIGHT,
+            width=self.width,
+            height=self.height,
             background="#526d3c",
             highlightthickness=0,
         )
         self.canvas.pack()
 
-        self.x = WINDOW_WIDTH / 2
-        self.y = WINDOW_HEIGHT / 2
+        self.x = self.width / 2
+        self.y = self.height / 2
         self.angle = -math.pi / 2
         self.keys_down = set()
         self.last_frame = time.perf_counter()
@@ -37,17 +40,41 @@ class Battlefield:
         root.bind("<KeyPress>", self.on_key_press)
         root.bind("<KeyRelease>", self.on_key_release)
         root.protocol("WM_DELETE_WINDOW", root.destroy)
+        root.attributes("-fullscreen", True)
         root.focus_set()
         self.update()
 
+    def set_fullscreen(self, enabled):
+        self.fullscreen = enabled
+        self.root.attributes("-fullscreen", enabled)
+
+        if enabled:
+            width = self.root.winfo_screenwidth()
+            height = self.root.winfo_screenheight()
+        else:
+            width = WINDOW_WIDTH
+            height = WINDOW_HEIGHT
+            x = (self.root.winfo_screenwidth() - width) // 2
+            y = (self.root.winfo_screenheight() - height) // 2
+            self.root.geometry(f"{width}x{height}+{x}+{y}")
+
+        self.width = width
+        self.height = height
+        self.canvas.config(width=width, height=height)
+        self.x = max(14, min(width - 14, self.x))
+        self.y = max(14, min(height - 14, self.y))
+        self.canvas.delete("terrain")
+        self.draw_terrain()
+        self.draw_player()
+
     def draw_terrain(self):
-        for x in range(0, WINDOW_WIDTH, 48):
+        for x in range(0, self.width, 48):
             self.canvas.create_line(
-                x, 0, x, WINDOW_HEIGHT, fill="#607b47", width=1
+                x, 0, x, self.height, fill="#607b47", width=1, tags="terrain"
             )
-        for y in range(0, WINDOW_HEIGHT, 48):
+        for y in range(0, self.height, 48):
             self.canvas.create_line(
-                0, y, WINDOW_WIDTH, y, fill="#607b47", width=1
+                0, y, self.width, y, fill="#607b47", width=1, tags="terrain"
             )
 
         self.canvas.create_text(
@@ -57,10 +84,17 @@ class Battlefield:
             text="W/S: move    A/D: turn",
             fill="#edf2df",
             font=("TkDefaultFont", 12, "bold"),
+            tags="terrain",
         )
 
     def on_key_press(self, event):
-        self.keys_down.add(event.keysym.lower())
+        key = event.keysym.lower()
+        if key == "f11":
+            self.set_fullscreen(not self.fullscreen)
+        elif key == "escape" and self.fullscreen:
+            self.set_fullscreen(False)
+        else:
+            self.keys_down.add(key)
 
     def on_key_release(self, event):
         self.keys_down.discard(event.keysym.lower())
@@ -203,8 +237,8 @@ class Battlefield:
 
         self.x += math.cos(self.angle) * movement
         self.y += math.sin(self.angle) * movement
-        self.x = max(14, min(WINDOW_WIDTH - 14, self.x))
-        self.y = max(14, min(WINDOW_HEIGHT - 14, self.y))
+        self.x = max(14, min(self.width - 14, self.x))
+        self.y = max(14, min(self.height - 14, self.y))
 
         self.draw_player()
         self.root.after(FRAME_INTERVAL_MS, self.update)
