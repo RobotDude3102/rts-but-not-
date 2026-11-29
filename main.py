@@ -1,6 +1,8 @@
+import heapq
 import math
 import time
 import tkinter as tk
+from collections import deque
 
 
 WINDOW_WIDTH = 960
@@ -13,6 +15,9 @@ PROJECTILE_COOLDOWN = 0.22
 PROJECTILE_RADIUS = 3
 BOT_ATTACK_RANGE = 240
 BOT_MOVE_SPEED = 110
+NAV_CELL_SIZE = 32
+BOT_RADIUS = 12
+PLAYER_RADIUS = 12
 BOT_FIRE_COOLDOWNS = {
     "infantry": 0.65,
     "scout": 0.35,
@@ -172,6 +177,9 @@ class Bot:
         self.class_name = class_name
         self.ai = ai
         self.last_shot = -BOT_FIRE_COOLDOWNS[class_name]
+        self.path = []
+        self.path_target = None
+        self.next_path_update = 0
 
 
 class BotAI:
@@ -192,8 +200,12 @@ class RiflemanAI(BotAI):
         if distance == 0:
             return
 
-        bot.angle = math.atan2(dy, dx)
-        if distance <= BOT_ATTACK_RANGE:
+        if distance <= BOT_ATTACK_RANGE and battlefield.segment_is_clear(
+            bot.x, bot.y, target_x, target_y, PROJECTILE_RADIUS
+        ):
+            bot.path.clear()
+            bot.path_target = None
+            bot.angle = math.atan2(dy, dx)
             if now - bot.last_shot >= BOT_FIRE_COOLDOWNS[bot.class_name]:
                 battlefield.spawn_projectile(
                     bot.x, bot.y, bot.angle, bot.class_name
@@ -201,11 +213,43 @@ class RiflemanAI(BotAI):
                 bot.last_shot = now
             return
 
-        travel = min(BOT_MOVE_SPEED * elapsed, distance - BOT_ATTACK_RANGE)
-        bot.x += dx / distance * travel
-        bot.y += dy / distance * travel
-        bot.x = max(14, min(battlefield.width - 14, bot.x))
-        bot.y = max(14, min(battlefield.height - 14, bot.y))
+        target_cell = battlefield.navigation_cell(target_x, target_y)
+        if target_cell != bot.path_target or now >= bot.next_path_update:
+            bot.path = battlefield.find_path((bot.x, bot.y), (target_x, target_y))
+            bot.path_target = target_cell
+            bot.next_path_update = now + 0.5
+
+        if not bot.path:
+            return
+
+        waypoint_x, waypoint_y = bot.path[0]
+        dx = waypoint_x - bot.x
+        dy = waypoint_y - bot.y
+        waypoint_distance = math.hypot(dx, dy)
+        move_speed = BOT_MOVE_SPEED * battlefield.terrain_speed_multiplier(
+            bot.x, bot.y
+        )
+        if waypoint_distance <= max(move_speed * elapsed, 4):
+            bot.path.pop(0)
+            if not bot.path:
+                return
+            waypoint_x, waypoint_y = bot.path[0]
+            dx = waypoint_x - bot.x
+            dy = waypoint_y - bot.y
+            waypoint_distance = math.hypot(dx, dy)
+
+        bot.angle = math.atan2(dy, dx)
+        travel = min(move_speed * elapsed, waypoint_distance)
+        next_x = bot.x + dx / waypoint_distance * travel
+        next_y = bot.y + dy / waypoint_distance * travel
+        if battlefield.segment_is_clear(
+            bot.x, bot.y, next_x, next_y, BOT_RADIUS
+        ):
+            bot.x = next_x
+            bot.y = next_y
+        else:
+            bot.path.clear()
+            bot.next_path_update = 0
 
 
 class Battlefield:
@@ -237,6 +281,8 @@ class Battlefield:
         self.unit_item_coords = {}
         self.unit_item_options = {}
         self.visible_unit_items = {}
+        self.terrain_zones = self.create_terrain_zones()
+        self.obstacles = self.create_obstacles()
         self.bots = [
             Bot(
                 "Team 2",
@@ -252,6 +298,7 @@ class Battlefield:
         self.create_selection_menus()
 
         self.draw_terrain()
+        self.draw_obstacles()
         self.draw_bots()
         self.draw_player()
 
@@ -319,17 +366,48 @@ class Battlefield:
         self.width = width
         self.height = height
         self.canvas.config(width=width, height=height)
+        self.terrain_zones = self.create_terrain_zones()
+        self.obstacles = self.create_obstacles()
         self.x = max(14, min(width - 14, self.x))
         self.y = max(14, min(height - 14, self.y))
+        if self.is_position_blocked(self.x, self.y, PLAYER_RADIUS):
+            cell = self.nearest_walkable_cell(self.navigation_cell(self.x, self.y))
+            if cell is not None:
+                self.x, self.y = self.cell_center(cell)
         for bot in self.bots:
             bot.x = max(14, min(width - 14, bot.x))
             bot.y = max(14, min(height - 14, bot.y))
+            bot.path.clear()
+            bot.path_target = None
+            if self.is_position_blocked(bot.x, bot.y, BOT_RADIUS):
+                cell = self.nearest_walkable_cell(
+                    self.navigation_cell(bot.x, bot.y)
+                )
+                if cell is not None:
+                    bot.x, bot.y = self.cell_center(cell)
         self.canvas.delete("terrain")
+        self.canvas.delete("obstacles")
         self.draw_terrain()
+        self.draw_obstacles()
         self.draw_bots()
         self.draw_player()
 
     def draw_terrain(self):
+        for zone in self.terrain_zones:
+            patch_width = zone["width"]
+            patch_height = zone["height"]
+            center_x = zone["x"]
+            center_y = zone["y"]
+            self.canvas.create_oval(
+                center_x - patch_width / 2,
+                center_y - patch_height / 2,
+                center_x + patch_width / 2,
+                center_y + patch_height / 2,
+                fill=zone["color"],
+                outline="",
+                tags="terrain",
+            )
+
         for x in range(0, self.width, 48):
             self.canvas.create_line(
                 x, 0, x, self.height, fill="#607b47", width=1, tags="terrain"
@@ -348,6 +426,301 @@ class Battlefield:
             font=("TkDefaultFont", 12, "bold"),
             tags="terrain",
         )
+
+    def create_terrain_zones(self):
+        return [
+            {
+                "kind": "grass",
+                "x": self.width * 0.18,
+                "y": self.height * 0.22,
+                "width": self.width * 0.10,
+                "height": self.height * 0.07,
+                "speed": 1.0,
+                "color": "#586f3e",
+            },
+            {
+                "kind": "rough",
+                "x": self.width * 0.82,
+                "y": self.height * 0.20,
+                "width": self.width * 0.12,
+                "height": self.height * 0.08,
+                "speed": 0.78,
+                "color": "#5b7140",
+            },
+            {
+                "kind": "mud",
+                "x": self.width * 0.48,
+                "y": self.height * 0.52,
+                "width": self.width * 0.18,
+                "height": self.height * 0.12,
+                "speed": 0.55,
+                "color": "#665b3c",
+            },
+            {
+                "kind": "grass",
+                "x": self.width * 0.24,
+                "y": self.height * 0.82,
+                "width": self.width * 0.14,
+                "height": self.height * 0.08,
+                "speed": 1.0,
+                "color": "#4e6738",
+            },
+            {
+                "kind": "rough",
+                "x": self.width * 0.82,
+                "y": self.height * 0.82,
+                "width": self.width * 0.11,
+                "height": self.height * 0.07,
+                "speed": 0.78,
+                "color": "#596f3d",
+            },
+            {
+                "kind": "grass",
+                "x": self.width * 0.51,
+                "y": self.height * 0.13,
+                "width": self.width * 0.08,
+                "height": self.height * 0.05,
+                "speed": 1.0,
+                "color": "#5b7140",
+            },
+        ]
+
+    def create_obstacles(self):
+        return [
+            {
+                "kind": "blockade",
+                "x": self.width * 0.59,
+                "y": self.height * 0.35,
+                "width": self.width * 0.20,
+                "height": 24,
+            },
+            {
+                "kind": "blockade",
+                "x": self.width * 0.23,
+                "y": self.height * 0.72,
+                "width": 24,
+                "height": self.height * 0.20,
+            },
+            {
+                "kind": "sandbag",
+                "x": self.width * 0.34,
+                "y": self.height * 0.57,
+                "width": self.width * 0.18,
+                "height": 18,
+            },
+            {
+                "kind": "sandbag",
+                "x": self.width * 0.79,
+                "y": self.height * 0.66,
+                "width": 18,
+                "height": self.height * 0.18,
+            },
+        ]
+
+    def draw_obstacles(self):
+        for obstacle in self.obstacles:
+            center_x = obstacle["x"]
+            center_y = obstacle["y"]
+            width = obstacle["width"]
+            height = obstacle["height"]
+            left = center_x - width / 2
+            top = center_y - height / 2
+            right = center_x + width / 2
+            bottom = center_y + height / 2
+            if obstacle["kind"] == "blockade":
+                self.canvas.create_rectangle(
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    fill="#765331",
+                    outline="#38291c",
+                    width=2,
+                    tags="obstacles",
+                )
+                self.canvas.create_line(
+                    left + 4,
+                    top + height * 0.3,
+                    right - 4,
+                    top + height * 0.3,
+                    fill="#a27a4d",
+                    width=2,
+                    tags="obstacles",
+                )
+                self.canvas.create_line(
+                    left + 4,
+                    top + height * 0.7,
+                    right - 4,
+                    top + height * 0.7,
+                    fill="#543b25",
+                    width=2,
+                    tags="obstacles",
+                )
+                continue
+
+            bag_count = max(2, int(max(width, height) // 18))
+            for index in range(bag_count):
+                offset = (index + 0.5) / bag_count - 0.5
+                if width >= height:
+                    bag_x = center_x + offset * width
+                    bag_y = center_y
+                    bag_width = min(20, width / bag_count + 2)
+                    bag_height = height
+                else:
+                    bag_x = center_x
+                    bag_y = center_y + offset * height
+                    bag_width = width
+                    bag_height = min(20, height / bag_count + 2)
+                self.canvas.create_oval(
+                    bag_x - bag_width / 2,
+                    bag_y - bag_height / 2,
+                    bag_x + bag_width / 2,
+                    bag_y + bag_height / 2,
+                    fill="#b9a477",
+                    outline="#756443",
+                    width=1,
+                    tags="obstacles",
+                )
+
+    def navigation_cell(self, x, y):
+        columns = max(1, math.ceil(self.width / NAV_CELL_SIZE))
+        rows = max(1, math.ceil(self.height / NAV_CELL_SIZE))
+        return (
+            max(0, min(columns - 1, int(x // NAV_CELL_SIZE))),
+            max(0, min(rows - 1, int(y // NAV_CELL_SIZE))),
+        )
+
+    def cell_center(self, cell):
+        return (
+            cell[0] * NAV_CELL_SIZE + NAV_CELL_SIZE / 2,
+            cell[1] * NAV_CELL_SIZE + NAV_CELL_SIZE / 2,
+        )
+
+    def is_position_blocked(self, x, y, radius=0):
+        if (
+            x < radius
+            or y < radius
+            or x > self.width - radius
+            or y > self.height - radius
+        ):
+            return True
+        for obstacle in self.obstacles:
+            half_width = obstacle["width"] / 2 + radius
+            half_height = obstacle["height"] / 2 + radius
+            if (
+                abs(x - obstacle["x"]) <= half_width
+                and abs(y - obstacle["y"]) <= half_height
+            ):
+                return True
+        return False
+
+    def terrain_speed_multiplier(self, x, y):
+        multiplier = 1.0
+        for zone in self.terrain_zones:
+            normalized_x = (x - zone["x"]) / (zone["width"] / 2)
+            normalized_y = (y - zone["y"]) / (zone["height"] / 2)
+            if normalized_x**2 + normalized_y**2 <= 1:
+                multiplier = min(multiplier, zone["speed"])
+        return multiplier
+
+    def is_cell_walkable(self, cell):
+        x, y = self.cell_center(cell)
+        return not self.is_position_blocked(x, y, BOT_RADIUS)
+
+    def nearest_walkable_cell(self, origin):
+        columns = max(1, math.ceil(self.width / NAV_CELL_SIZE))
+        rows = max(1, math.ceil(self.height / NAV_CELL_SIZE))
+        frontier = deque([origin])
+        visited = {origin}
+        neighbors = (
+            (-1, 0), (1, 0), (0, -1), (0, 1),
+            (-1, -1), (-1, 1), (1, -1), (1, 1),
+        )
+        while frontier:
+            cell = frontier.popleft()
+            if self.is_cell_walkable(cell):
+                return cell
+            for dx, dy in neighbors:
+                next_cell = (cell[0] + dx, cell[1] + dy)
+                if (
+                    0 <= next_cell[0] < columns
+                    and 0 <= next_cell[1] < rows
+                    and next_cell not in visited
+                ):
+                    visited.add(next_cell)
+                    frontier.append(next_cell)
+        return None
+
+    def find_path(self, start, goal):
+        start_cell = self.nearest_walkable_cell(
+            self.navigation_cell(*start)
+        )
+        goal_cell = self.nearest_walkable_cell(
+            self.navigation_cell(*goal)
+        )
+        if start_cell is None or goal_cell is None or start_cell == goal_cell:
+            return []
+
+        neighbors = (
+            (-1, 0), (1, 0), (0, -1), (0, 1),
+            (-1, -1), (-1, 1), (1, -1), (1, 1),
+        )
+
+        def distance(first, second):
+            return math.hypot(first[0] - second[0], first[1] - second[1])
+
+        frontier = [(distance(start_cell, goal_cell), 0, start_cell)]
+        came_from = {start_cell: None}
+        costs = {start_cell: 0}
+        while frontier:
+            _, cost, current = heapq.heappop(frontier)
+            if cost != costs[current]:
+                continue
+            if current == goal_cell:
+                break
+
+            for dx, dy in neighbors:
+                next_cell = (current[0] + dx, current[1] + dy)
+                if not self.is_cell_walkable(next_cell):
+                    continue
+                if dx and dy and (
+                    not self.is_cell_walkable((current[0] + dx, current[1]))
+                    or not self.is_cell_walkable((current[0], current[1] + dy))
+                ):
+                    continue
+
+                step_cost = math.sqrt(2) if dx and dy else 1
+                terrain_cost = 1 / self.terrain_speed_multiplier(
+                    *self.cell_center(next_cell)
+                )
+                next_cost = cost + step_cost * terrain_cost
+                if next_cost >= costs.get(next_cell, float("inf")):
+                    continue
+                costs[next_cell] = next_cost
+                came_from[next_cell] = current
+                priority = next_cost + distance(next_cell, goal_cell)
+                heapq.heappush(frontier, (priority, next_cost, next_cell))
+
+        if goal_cell not in came_from:
+            return []
+        path = []
+        current = goal_cell
+        while current != start_cell:
+            path.append(self.cell_center(current))
+            current = came_from[current]
+        path.reverse()
+        return path
+
+    def segment_is_clear(self, x1, y1, x2, y2, radius=0):
+        distance = math.hypot(x2 - x1, y2 - y1)
+        steps = max(1, math.ceil(distance / 8))
+        for step in range(1, steps + 1):
+            fraction = step / steps
+            x = x1 + (x2 - x1) * fraction
+            y = y1 + (y2 - y1) * fraction
+            if self.is_position_blocked(x, y, radius):
+                return False
+        return True
 
     def on_key_press(self, event):
         key = event.keysym.lower()
@@ -619,28 +992,33 @@ class Battlefield:
     def update_projectiles(self, elapsed):
         remaining = []
         for projectile in self.projectiles:
-            projectile["x"] += projectile["vx"] * elapsed
-            projectile["y"] += projectile["vy"] * elapsed
+            old_x = projectile["x"]
+            old_y = projectile["y"]
+            next_x = old_x + projectile["vx"] * elapsed
+            next_y = old_y + projectile["vy"] * elapsed
             projectile["life"] -= elapsed
 
-            x = projectile["x"]
-            y = projectile["y"]
             if (
                 projectile["life"] <= 0
-                or x < -PROJECTILE_RADIUS
-                or x > self.width + PROJECTILE_RADIUS
-                or y < -PROJECTILE_RADIUS
-                or y > self.height + PROJECTILE_RADIUS
+                or next_x < -PROJECTILE_RADIUS
+                or next_x > self.width + PROJECTILE_RADIUS
+                or next_y < -PROJECTILE_RADIUS
+                or next_y > self.height + PROJECTILE_RADIUS
+                or not self.segment_is_clear(
+                    old_x, old_y, next_x, next_y, PROJECTILE_RADIUS
+                )
             ):
                 self.canvas.delete(projectile["item"])
                 continue
 
+            projectile["x"] = next_x
+            projectile["y"] = next_y
             self.canvas.coords(
                 projectile["item"],
-                x - PROJECTILE_RADIUS,
-                y - PROJECTILE_RADIUS,
-                x + PROJECTILE_RADIUS,
-                y + PROJECTILE_RADIUS,
+                next_x - PROJECTILE_RADIUS,
+                next_y - PROJECTILE_RADIUS,
+                next_x + PROJECTILE_RADIUS,
+                next_y + PROJECTILE_RADIUS,
             )
             remaining.append(projectile)
         self.projectiles = remaining
@@ -661,8 +1039,21 @@ class Battlefield:
         if "s" in self.keys_down:
             movement -= PLAYER_SPEED * elapsed
 
-        self.x += math.cos(self.angle) * movement
-        self.y += math.sin(self.angle) * movement
+        movement *= self.terrain_speed_multiplier(self.x, self.y)
+        next_x = self.x + math.cos(self.angle) * movement
+        next_y = self.y + math.sin(self.angle) * movement
+        if self.segment_is_clear(self.x, self.y, next_x, next_y, PLAYER_RADIUS):
+            self.x = next_x
+            self.y = next_y
+        else:
+            if self.segment_is_clear(
+                self.x, self.y, next_x, self.y, PLAYER_RADIUS
+            ):
+                self.x = next_x
+            if self.segment_is_clear(
+                self.x, self.y, self.x, next_y, PLAYER_RADIUS
+            ):
+                self.y = next_y
         self.x = max(14, min(self.width - 14, self.x))
         self.y = max(14, min(self.height - 14, self.y))
 

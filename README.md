@@ -16,6 +16,7 @@ Use **W/S** to move forward or backward and **A/D** to turn. Press **Space** or
 unit model.
 
 The bot uses a replaceable AI behavior. The default rifleman behavior seeks the
-nearest unit on another team, moves toward it until in range, then stops and
-fires. It ignores units on its own team. Bot fire intervals vary by class:
-scouts fire fastest, while heavy units fire slowest.
+nearest unit on another team, plans around blockades and sandbags, and fires
+only when it has a clear line of sight. Units collide with obstacles, and
+projectiles stop at them. It ignores units on its own team. Bot fire intervals
+vary by class: scouts fire fastest, while heavy units fire slowest.
