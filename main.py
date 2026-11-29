@@ -15,16 +15,28 @@ PROJECTILE_RADIUS = 3
 BOT_ATTACK_RANGE = 240
 BOT_TURN_SPEED = 2.8
 BOT_ACCELERATION = 360
+BOT_FIRE_COOLDOWN_MULTIPLIER = 3.0
+BOT_RELOAD_MOVEMENT_MULTIPLIER = 0.5
+BOT_SIGHT_RANGE = 1000
+BOT_VISION_HALF_ANGLE = math.radians(50)
+BOT_DETECTION_MIN_DELAY = 0.15
+BOT_DETECTION_MAX_DELAY = 2.0
+BOT_SEARCH_DURATION = 4.0
+BOT_GUARD_SCAN_SPEED = 0.45
+BOT_SEARCH_SCAN_SPEED = 1.2
+BOT_STATE_SEARCHING = "searching"
+BOT_STATE_PURSUIT = "pursuit"
+BOT_STATE_GUARDING = "guarding"
 NAV_CELL_SIZE = 32
 BOT_RADIUS = 12
 PLAYER_RADIUS = 12
 UNIT_MAX_HEALTH = 100
 SHADOW_UPDATE_DISTANCE = 6
 CLASS_MOVE_SPEED = {
-    "infantry": 190,
-    "scout": 240,
-    "heavy": 125,
-    "medic": 170,
+    "infantry": 152,
+    "scout": 192,
+    "heavy": 100,
+    "medic": 136,
 }
 CLASS_DAMAGE = {
     "infantry": 25,
@@ -33,11 +45,16 @@ CLASS_DAMAGE = {
     "medic": 12,
 }
 SHADOW_LENGTH_MULTIPLIER = 3
+MAP_AREA_MULTIPLIER = 20
+ISLAND_RADIUS_FRACTION = 0.46
+MAP_LINEAR_SCALE = math.sqrt(
+    MAP_AREA_MULTIPLIER / (math.pi * ISLAND_RADIUS_FRACTION**2)
+)
 BOT_FIRE_COOLDOWNS = {
-    "infantry": 0.65,
-    "scout": 0.35,
-    "heavy": 1.0,
-    "medic": 0.8,
+    "infantry": 0.65 * BOT_FIRE_COOLDOWN_MULTIPLIER,
+    "scout": 0.35 * BOT_FIRE_COOLDOWN_MULTIPLIER,
+    "heavy": 1.0 * BOT_FIRE_COOLDOWN_MULTIPLIER,
+    "medic": 0.8 * BOT_FIRE_COOLDOWN_MULTIPLIER,
 }
 
 TEAM_PALETTES = {
@@ -189,6 +206,14 @@ class Bot:
         self.x = x
         self.y = y
         self.angle = 0
+        self.guard_x = x
+        self.guard_y = y
+        self.state = BOT_STATE_GUARDING
+        self.last_known_target = None
+        self.search_until = 0.0
+        self.detection_target = None
+        self.detection_started = 0.0
+        self.detection_delay = 0.0
         self.class_name = class_name
         self.ai = ai
         self.health = UNIT_MAX_HEALTH
@@ -206,6 +231,15 @@ class BotAI:
 
 
 class RiflemanAI(BotAI):
+    @staticmethod
+    def movement_speed(bot, battlefield, now):
+        speed = battlefield.unit_move_speed(
+            bot.class_name, bot.x, bot.y
+        )
+        if now < bot.last_shot + BOT_FIRE_COOLDOWNS[bot.class_name]:
+            return speed * BOT_RELOAD_MOVEMENT_MULTIPLIER
+        return speed
+
     @staticmethod
     def turn_toward(bot, target_angle, elapsed):
         difference = (target_angle - bot.angle + math.pi) % math.tau - math.pi
@@ -245,45 +279,16 @@ class RiflemanAI(BotAI):
             bot.vy = 0
             return False
 
-    def update(self, bot, battlefield, elapsed, now):
-        move_speed = battlefield.unit_move_speed(
-            bot.class_name, bot.x, bot.y
-        )
-        target = battlefield.find_nearest_enemy(bot.team, bot.x, bot.y)
-        if target is None:
-            self.ease_velocity(bot, 0, 0, elapsed, move_speed)
-            self.move_with_velocity(bot, battlefield, elapsed)
-            return
-
-        target_x, target_y = target
+    def move_toward(self, bot, battlefield, target_x, target_y, elapsed, now):
+        move_speed = self.movement_speed(bot, battlefield, now)
         dx = target_x - bot.x
         dy = target_y - bot.y
         distance = math.hypot(dx, dy)
-        if distance == 0:
-            self.ease_velocity(bot, 0, 0, elapsed, move_speed)
-            self.move_with_velocity(bot, battlefield, elapsed)
-            return
-
-        if distance <= BOT_ATTACK_RANGE and battlefield.segment_is_clear(
-            bot.x, bot.y, target_x, target_y, PROJECTILE_RADIUS
-        ):
+        if distance <= 18:
             bot.path.clear()
             bot.path_target = None
             self.ease_velocity(bot, 0, 0, elapsed, move_speed)
             self.move_with_velocity(bot, battlefield, elapsed)
-            target_angle = math.atan2(dy, dx)
-            self.turn_toward(bot, target_angle, elapsed)
-            aim_error = abs(
-                (target_angle - bot.angle + math.pi) % math.tau - math.pi
-            )
-            if (
-                aim_error < 0.15
-                and now - bot.last_shot >= BOT_FIRE_COOLDOWNS[bot.class_name]
-            ):
-                battlefield.spawn_projectile(
-                    bot.x, bot.y, bot.angle, bot.class_name, bot.team
-                )
-                bot.last_shot = now
             return
 
         target_cell = battlefield.navigation_cell(target_x, target_y)
@@ -328,22 +333,100 @@ class RiflemanAI(BotAI):
             bot.path.clear()
             bot.next_path_update = 0
 
+    def scan(self, bot, speed, elapsed):
+        bot.angle = (bot.angle + speed * elapsed) % math.tau
+
+    def update(self, bot, battlefield, elapsed, now):
+        visible_target = battlefield.find_visible_enemy(bot, now)
+        if visible_target is not None:
+            bot.state = BOT_STATE_PURSUIT
+            bot.last_known_target = visible_target
+        elif bot.state == BOT_STATE_PURSUIT:
+            bot.state = BOT_STATE_SEARCHING
+            bot.search_until = now + BOT_SEARCH_DURATION
+
+        if bot.state == BOT_STATE_PURSUIT and visible_target is not None:
+            target_x, target_y = visible_target
+            dx = target_x - bot.x
+            dy = target_y - bot.y
+            distance = math.hypot(dx, dy)
+            if distance <= BOT_ATTACK_RANGE:
+                bot.path.clear()
+                bot.path_target = None
+                move_speed = self.movement_speed(bot, battlefield, now)
+                self.ease_velocity(bot, 0, 0, elapsed, move_speed)
+                self.move_with_velocity(bot, battlefield, elapsed)
+                target_angle = math.atan2(dy, dx)
+                self.turn_toward(bot, target_angle, elapsed)
+                aim_error = abs(
+                    (target_angle - bot.angle + math.pi) % math.tau - math.pi
+                )
+                if (
+                    aim_error < 0.15
+                    and now
+                    >= bot.last_shot + BOT_FIRE_COOLDOWNS[bot.class_name]
+                ):
+                    battlefield.spawn_projectile(
+                        bot.x, bot.y, bot.angle, bot.class_name, bot.team
+                    )
+                    bot.last_shot = now
+                return
+            self.move_toward(
+                bot, battlefield, target_x, target_y, elapsed, now
+            )
+            return
+
+        if bot.state == BOT_STATE_SEARCHING:
+            if now >= bot.search_until:
+                bot.state = BOT_STATE_GUARDING
+                bot.last_known_target = None
+            elif bot.last_known_target is not None:
+                target_x, target_y = bot.last_known_target
+                if math.hypot(target_x - bot.x, target_y - bot.y) > 24:
+                    self.move_toward(
+                        bot, battlefield, target_x, target_y, elapsed, now
+                    )
+                else:
+                    move_speed = self.movement_speed(bot, battlefield, now)
+                    self.ease_velocity(bot, 0, 0, elapsed, move_speed)
+                    self.move_with_velocity(bot, battlefield, elapsed)
+                    self.scan(bot, BOT_SEARCH_SCAN_SPEED, elapsed)
+                return
+
+        guard_distance = math.hypot(bot.guard_x - bot.x, bot.guard_y - bot.y)
+        if guard_distance > 24:
+            self.move_toward(
+                bot, battlefield, bot.guard_x, bot.guard_y, elapsed, now
+            )
+        else:
+            move_speed = self.movement_speed(bot, battlefield, now)
+            self.ease_velocity(bot, 0, 0, elapsed, move_speed)
+            self.move_with_velocity(bot, battlefield, elapsed)
+            self.scan(bot, BOT_GUARD_SCAN_SPEED, elapsed)
+
 
 class Battlefield:
     def __init__(self, root):
         self.root = root
         self.root.title("rts")
         self.fullscreen = True
-        self.width = root.winfo_screenwidth()
-        self.height = root.winfo_screenheight()
+        self.view_width = root.winfo_screenwidth()
+        self.view_height = root.winfo_screenheight()
+        self.base_width = self.view_width
+        self.base_height = self.view_height
+        self.width = self.base_width * MAP_LINEAR_SCALE
+        self.height = self.base_height * MAP_LINEAR_SCALE
+        self.camera_x = 0
+        self.camera_y = 0
         self.root.resizable(True, True)
 
         self.canvas = tk.Canvas(
             root,
-            width=self.width,
-            height=self.height,
-            background="#526d3c",
+            width=self.view_width,
+            height=self.view_height,
+            background="#4c8294",
             highlightthickness=0,
+            scrollregion=(0, 0, self.width, self.height),
         )
         self.canvas.pack()
 
@@ -375,13 +458,15 @@ class Battlefield:
                 class_name="infantry",
             ),
         ]
+        for bot in self.bots:
+            bot.angle = math.atan2(self.y - bot.y, self.x - bot.x)
 
         self.team_var = tk.StringVar(value="Team 1")
         self.class_var = tk.StringVar(value="Infantry")
         self.create_selection_menus()
         self.death_item = self.canvas.create_text(
-            self.width / 2,
-            self.height / 2,
+            self.x,
+            self.y,
             text="UNIT DESTROYED",
             fill="#f3d9bd",
             font=("TkDefaultFont", 26, "bold"),
@@ -394,6 +479,7 @@ class Battlefield:
         self.draw_bots()
         self.draw_player()
         self.update_shadows()
+        self.update_camera()
 
         root.bind("<KeyPress>", self.on_key_press)
         root.bind("<KeyRelease>", self.on_key_release)
@@ -457,40 +543,44 @@ class Battlefield:
             y = (self.root.winfo_screenheight() - height) // 2
             self.root.geometry(f"{width}x{height}+{x}+{y}")
 
-        self.width = width
-        self.height = height
-        self.canvas.config(width=width, height=height)
-        self.terrain_zones = self.create_terrain_zones()
-        self.obstacles = self.create_obstacles()
-        self.x = max(14, min(width - 14, self.x))
-        self.y = max(14, min(height - 14, self.y))
-        if self.is_position_blocked(self.x, self.y, PLAYER_RADIUS):
-            cell = self.nearest_walkable_cell(self.navigation_cell(self.x, self.y))
-            if cell is not None:
-                self.x, self.y = self.cell_center(cell)
-        for bot in self.bots:
-            bot.x = max(14, min(width - 14, bot.x))
-            bot.y = max(14, min(height - 14, bot.y))
-            bot.path.clear()
-            bot.path_target = None
-            if self.is_position_blocked(bot.x, bot.y, BOT_RADIUS):
-                cell = self.nearest_walkable_cell(
-                    self.navigation_cell(bot.x, bot.y)
-                )
-                if cell is not None:
-                    bot.x, bot.y = self.cell_center(cell)
-        self.canvas.delete("terrain")
-        self.canvas.delete("obstacles")
-        self.canvas.coords(self.death_item, width / 2, height / 2)
-        self.draw_terrain()
-        self.draw_obstacles()
+        self.view_width = width
+        self.view_height = height
+        self.canvas.config(
+            width=width,
+            height=height,
+            scrollregion=(0, 0, self.width, self.height),
+        )
         self.draw_bots()
         self.draw_player()
         self.update_shadows(force=True)
+        self.update_camera()
 
     def draw_terrain(self):
         if hasattr(self, "fps_item"):
             self.canvas.delete(self.fps_item)
+        if hasattr(self, "help_item"):
+            self.canvas.delete(self.help_item)
+
+        shoreline = self.island_outline(inset=0)
+        land = self.island_outline(inset=14)
+        self.canvas.create_polygon(
+            *shoreline,
+            fill="#c6b37a",
+            outline="",
+            smooth=True,
+            splinesteps=12,
+            tags="terrain",
+        )
+        self.canvas.create_polygon(
+            *land,
+            fill="#526d3c",
+            outline="#426038",
+            width=2,
+            smooth=True,
+            splinesteps=12,
+            tags="terrain",
+        )
+
         for zone in self.terrain_zones:
             patch_width = zone["width"]
             patch_height = zone["height"]
@@ -506,23 +596,14 @@ class Battlefield:
                 tags="terrain",
             )
 
-        for x in range(0, self.width, 48):
-            self.canvas.create_line(
-                x, 0, x, self.height, fill="#607b47", width=1, tags="terrain"
-            )
-        for y in range(0, self.height, 48):
-            self.canvas.create_line(
-                0, y, self.width, y, fill="#607b47", width=1, tags="terrain"
-            )
-
-        self.canvas.create_text(
+        self.help_item = self.canvas.create_text(
             16,
             16,
             anchor="nw",
-            text="W/S: move    A/D: turn    Space/Left click: fire",
+            text="W/S: move    A/D: turn    Space/Left click: fire    Camera follows",
             fill="#edf2df",
             font=("TkDefaultFont", 12, "bold"),
-            tags="terrain",
+            tags="hud",
         )
         self.fps_item = self.canvas.create_text(
             16,
@@ -534,14 +615,65 @@ class Battlefield:
             tags="hud",
         )
 
+    @staticmethod
+    def island_radius_scale(angle):
+        return (
+            1
+            + 0.045 * math.sin(3 * angle + 0.4)
+            + 0.025 * math.cos(5 * angle - 0.6)
+            + 0.015 * math.sin(8 * angle + 1.0)
+        )
+
+    def island_outline(self, inset=0):
+        center_x = self.width / 2
+        center_y = self.height / 2
+        radius_x = self.width * ISLAND_RADIUS_FRACTION - inset
+        radius_y = self.height * ISLAND_RADIUS_FRACTION - inset
+        points = []
+        for index in range(96):
+            angle = math.tau * index / 96
+            radius = self.island_radius_scale(angle)
+            points.extend(
+                (
+                    center_x + math.cos(angle) * radius_x * radius,
+                    center_y + math.sin(angle) * radius_y * radius,
+                )
+            )
+        return points
+
+    def update_camera(self):
+        left = max(
+            0,
+            min(self.width - self.view_width, self.x - self.view_width / 2),
+        )
+        top = max(
+            0,
+            min(self.height - self.view_height, self.y - self.view_height / 2),
+        )
+        self.canvas.xview_moveto(left / self.width)
+        self.canvas.yview_moveto(top / self.height)
+        self.camera_x = self.canvas.canvasx(0)
+        self.camera_y = self.canvas.canvasy(0)
+        self.canvas.coords(
+            self.help_item, self.camera_x + 16, self.camera_y + 16
+        )
+        self.canvas.coords(
+            self.fps_item, self.camera_x + 16, self.camera_y + 40
+        )
+        self.canvas.coords(
+            self.death_item,
+            self.camera_x + self.view_width / 2,
+            self.camera_y + self.view_height / 2,
+        )
+
     def create_terrain_zones(self):
         return [
             {
                 "kind": "grass",
                 "x": self.width * 0.18,
                 "y": self.height * 0.22,
-                "width": self.width * 0.10,
-                "height": self.height * 0.07,
+                "width": self.base_width * 0.10,
+                "height": self.base_height * 0.07,
                 "speed": 1.0,
                 "color": "#586f3e",
             },
@@ -549,8 +681,8 @@ class Battlefield:
                 "kind": "rough",
                 "x": self.width * 0.82,
                 "y": self.height * 0.20,
-                "width": self.width * 0.12,
-                "height": self.height * 0.08,
+                "width": self.base_width * 0.12,
+                "height": self.base_height * 0.08,
                 "speed": 0.78,
                 "color": "#5b7140",
             },
@@ -558,8 +690,8 @@ class Battlefield:
                 "kind": "mud",
                 "x": self.width * 0.48,
                 "y": self.height * 0.52,
-                "width": self.width * 0.18,
-                "height": self.height * 0.12,
+                "width": self.base_width * 0.18,
+                "height": self.base_height * 0.12,
                 "speed": 0.55,
                 "color": "#665b3c",
             },
@@ -567,8 +699,8 @@ class Battlefield:
                 "kind": "grass",
                 "x": self.width * 0.24,
                 "y": self.height * 0.82,
-                "width": self.width * 0.14,
-                "height": self.height * 0.08,
+                "width": self.base_width * 0.14,
+                "height": self.base_height * 0.08,
                 "speed": 1.0,
                 "color": "#4e6738",
             },
@@ -576,8 +708,8 @@ class Battlefield:
                 "kind": "rough",
                 "x": self.width * 0.82,
                 "y": self.height * 0.82,
-                "width": self.width * 0.11,
-                "height": self.height * 0.07,
+                "width": self.base_width * 0.11,
+                "height": self.base_height * 0.07,
                 "speed": 0.78,
                 "color": "#596f3d",
             },
@@ -585,8 +717,8 @@ class Battlefield:
                 "kind": "grass",
                 "x": self.width * 0.51,
                 "y": self.height * 0.13,
-                "width": self.width * 0.08,
-                "height": self.height * 0.05,
+                "width": self.base_width * 0.08,
+                "height": self.base_height * 0.05,
                 "speed": 1.0,
                 "color": "#5b7140",
             },
@@ -598,7 +730,7 @@ class Battlefield:
                 "kind": "blockade",
                 "x": self.width * 0.59,
                 "y": self.height * 0.35,
-                "width": self.width * 0.20,
+                "width": self.base_width * 0.20,
                 "height": 24,
             },
             {
@@ -606,13 +738,13 @@ class Battlefield:
                 "x": self.width * 0.23,
                 "y": self.height * 0.72,
                 "width": 24,
-                "height": self.height * 0.20,
+                "height": self.base_height * 0.20,
             },
             {
                 "kind": "sandbag",
                 "x": self.width * 0.34,
                 "y": self.height * 0.57,
-                "width": self.width * 0.18,
+                "width": self.base_width * 0.18,
                 "height": 18,
             },
             {
@@ -620,7 +752,7 @@ class Battlefield:
                 "x": self.width * 0.79,
                 "y": self.height * 0.66,
                 "width": 18,
-                "height": self.height * 0.18,
+                "height": self.base_height * 0.18,
             },
         ]
 
@@ -831,12 +963,7 @@ class Battlefield:
         )
 
     def is_position_blocked(self, x, y, radius=0):
-        if (
-            x < radius
-            or y < radius
-            or x > self.width - radius
-            or y > self.height - radius
-        ):
+        if not self.is_on_island(x, y, radius):
             return True
         for obstacle in self.obstacles:
             half_width = obstacle["width"] / 2 + radius
@@ -847,6 +974,21 @@ class Battlefield:
             ):
                 return True
         return False
+
+    def is_on_island(self, x, y, margin=0):
+        normalized_x = (x - self.width / 2) / (
+            self.width * ISLAND_RADIUS_FRACTION
+        )
+        normalized_y = (y - self.height / 2) / (
+            self.height * ISLAND_RADIUS_FRACTION
+        )
+        angle = math.atan2(normalized_y, normalized_x)
+        pixels_per_radius = math.hypot(
+            math.cos(angle) * self.width * ISLAND_RADIUS_FRACTION,
+            math.sin(angle) * self.height * ISLAND_RADIUS_FRACTION,
+        )
+        max_radius = self.island_radius_scale(angle) - margin / pixels_per_radius
+        return math.hypot(normalized_x, normalized_y) <= max_radius
 
     def terrain_speed_multiplier(self, x, y):
         multiplier = 1.0
@@ -956,6 +1098,50 @@ class Battlefield:
             x = x1 + (x2 - x1) * fraction
             y = y1 + (y2 - y1) * fraction
             if self.is_position_blocked(x, y, radius):
+                return False
+        return True
+
+    @staticmethod
+    def segment_intersects_rectangle(x1, y1, x2, y2, left, top, right, bottom):
+        delta_x = x2 - x1
+        delta_y = y2 - y1
+        lower_bound = 0.0
+        upper_bound = 1.0
+        for direction, offset in (
+            (-delta_x, x1 - left),
+            (delta_x, right - x1),
+            (-delta_y, y1 - top),
+            (delta_y, bottom - y1),
+        ):
+            if direction == 0:
+                if offset < 0:
+                    return False
+                continue
+            fraction = offset / direction
+            if direction < 0:
+                lower_bound = max(lower_bound, fraction)
+            else:
+                upper_bound = min(upper_bound, fraction)
+            if lower_bound > upper_bound:
+                return False
+        return True
+
+    def has_line_of_sight(self, x1, y1, x2, y2):
+        if not self.segment_is_clear(x1, y1, x2, y2):
+            return False
+        for obstacle in self.obstacles:
+            half_width = obstacle["width"] / 2
+            half_height = obstacle["height"] / 2
+            if self.segment_intersects_rectangle(
+                x1,
+                y1,
+                x2,
+                y2,
+                obstacle["x"] - half_width,
+                obstacle["y"] - half_height,
+                obstacle["x"] + half_width,
+                obstacle["y"] + half_height,
+            ):
                 return False
         return True
 
@@ -1273,18 +1459,53 @@ class Battlefield:
             }
         )
 
-    def find_nearest_enemy(self, team, x, y):
+    def find_visible_enemy(self, bot, now):
         targets = []
-        if self.player_health > 0 and self.team_var.get() != team:
-            targets.append((self.x, self.y))
+        if self.player_health > 0 and self.team_var.get() != bot.team:
+            targets.append(("player", self.x, self.y))
         targets.extend(
-            (bot.x, bot.y)
-            for bot in self.bots
-            if bot.health > 0 and bot.team != team
+            (("bot", id(other)), other.x, other.y)
+            for other in self.bots
+            if other is not bot and other.health > 0 and other.team != bot.team
         )
-        if not targets:
+
+        visible_targets = []
+        for target_key, target_x, target_y in targets:
+            dx = target_x - bot.x
+            dy = target_y - bot.y
+            distance = math.hypot(dx, dy)
+            if distance > BOT_SIGHT_RANGE:
+                continue
+            if distance > 0:
+                target_angle = math.atan2(dy, dx)
+                angle_difference = abs(
+                    (target_angle - bot.angle + math.pi) % math.tau - math.pi
+                )
+                if angle_difference > BOT_VISION_HALF_ANGLE:
+                    continue
+            if self.has_line_of_sight(bot.x, bot.y, target_x, target_y):
+                visible_targets.append(
+                    (distance, target_key, (target_x, target_y))
+                )
+
+        if not visible_targets:
+            bot.detection_target = None
             return None
-        return min(targets, key=lambda target: math.hypot(target[0] - x, target[1] - y))
+        distance, target_key, target_position = min(
+            visible_targets, key=lambda target: target[0]
+        )
+        if bot.detection_target != target_key:
+            bot.detection_target = target_key
+            bot.detection_started = now
+            distance_ratio = min(distance / BOT_SIGHT_RANGE, 1.0)
+            bot.detection_delay = (
+                BOT_DETECTION_MIN_DELAY
+                + (BOT_DETECTION_MAX_DELAY - BOT_DETECTION_MIN_DELAY)
+                * distance_ratio
+            )
+        if now - bot.detection_started < bot.detection_delay:
+            return None
+        return target_position
 
     def find_projectile_hit(self, projectile, x1, y1, x2, y2):
         segment_x = x2 - x1
@@ -1428,6 +1649,7 @@ class Battlefield:
         self.draw_player()
         self.update_projectiles(elapsed)
         self.update_shadows()
+        self.update_camera()
         self.root.after(FRAME_INTERVAL_MS, self.update)
 
 
