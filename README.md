@@ -15,6 +15,7 @@ Use **W/S** to move forward or backward and **A/D** to turn. Press **Space** or
 **Class** dropdowns in the top-right to change the player's team colors and
 unit model.
 
-Bots use a replaceable AI behavior. The default rifleman behavior seeks the
+The bot uses a replaceable AI behavior. The default rifleman behavior seeks the
 nearest unit on another team, moves toward it until in range, then stops and
-fires. Bots on the same team ignore each other.
+fires. It ignores units on its own team. Bot fire intervals vary by class:
+scouts fire fastest, while heavy units fire slowest.

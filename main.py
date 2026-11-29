@@ -13,7 +13,12 @@ PROJECTILE_COOLDOWN = 0.22
 PROJECTILE_RADIUS = 3
 BOT_ATTACK_RANGE = 240
 BOT_MOVE_SPEED = 110
-BOT_PROJECTILE_COOLDOWN = 0.65
+BOT_FIRE_COOLDOWNS = {
+    "infantry": 0.65,
+    "scout": 0.35,
+    "heavy": 1.0,
+    "medic": 0.8,
+}
 
 TEAM_PALETTES = {
     "Team 1": {
@@ -159,14 +164,14 @@ CLASS_SHAPES = {
 
 
 class Bot:
-    def __init__(self, team, x, y, ai):
+    def __init__(self, team, x, y, ai, class_name="infantry"):
         self.team = team
         self.x = x
         self.y = y
         self.angle = 0
-        self.class_name = "infantry"
+        self.class_name = class_name
         self.ai = ai
-        self.last_shot = -BOT_PROJECTILE_COOLDOWN
+        self.last_shot = -BOT_FIRE_COOLDOWNS[class_name]
 
 
 class BotAI:
@@ -189,7 +194,7 @@ class RiflemanAI(BotAI):
 
         bot.angle = math.atan2(dy, dx)
         if distance <= BOT_ATTACK_RANGE:
-            if now - bot.last_shot >= BOT_PROJECTILE_COOLDOWN:
+            if now - bot.last_shot >= BOT_FIRE_COOLDOWNS[bot.class_name]:
                 battlefield.spawn_projectile(
                     bot.x, bot.y, bot.angle, bot.class_name
                 )
@@ -229,10 +234,13 @@ class Battlefield:
         self.projectiles = []
         self.last_shot = -PROJECTILE_COOLDOWN
         self.bots = [
-            Bot("Team 1", self.width * 0.28, self.height * 0.30, RiflemanAI()),
-            Bot("Team 2", self.width * 0.72, self.height * 0.28, RiflemanAI()),
-            Bot("Team 3", self.width * 0.72, self.height * 0.72, RiflemanAI()),
-            Bot("Team 4", self.width * 0.28, self.height * 0.72, RiflemanAI()),
+            Bot(
+                "Team 2",
+                self.width * 0.72,
+                self.height * 0.28,
+                RiflemanAI(),
+                class_name="infantry",
+            ),
         ]
 
         self.team_var = tk.StringVar(value="Team 1")
