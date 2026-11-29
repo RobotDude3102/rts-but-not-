@@ -56,6 +56,18 @@ BOT_FIRE_COOLDOWNS = {
     "heavy": 1.0 * BOT_FIRE_COOLDOWN_MULTIPLIER,
     "medic": 0.8 * BOT_FIRE_COOLDOWN_MULTIPLIER,
 }
+BOT_SPAWN_POSITIONS = (
+    (0.72, 0.28),
+    (0.28, 0.28),
+    (0.72, 0.72),
+    (0.28, 0.72),
+    (0.50, 0.15),
+    (0.85, 0.50),
+    (0.50, 0.85),
+    (0.15, 0.50),
+    (0.63, 0.18),
+    (0.37, 0.82),
+)
 
 TEAM_PALETTES = {
     "Team 1": {
@@ -406,7 +418,11 @@ class RiflemanAI(BotAI):
 
 
 class Battlefield:
-    def __init__(self, root):
+    def __init__(self, root, enemy_count=1):
+        if not 1 <= enemy_count <= len(BOT_SPAWN_POSITIONS):
+            raise ValueError(
+                f"enemy_count must be between 1 and {len(BOT_SPAWN_POSITIONS)}"
+            )
         self.root = root
         self.root.title("rts")
         self.fullscreen = True
@@ -450,13 +466,8 @@ class Battlefield:
         self.shadow_items = []
         self.shadow_origin = None
         self.bots = [
-            Bot(
-                "Team 2",
-                self.width * 0.72,
-                self.height * 0.28,
-                RiflemanAI(),
-                class_name="infantry",
-            ),
+            Bot("Team 2", self.width * x, self.height * y, RiflemanAI())
+            for x, y in BOT_SPAWN_POSITIONS[:enemy_count]
         ]
         for bot in self.bots:
             bot.angle = math.atan2(self.y - bot.y, self.x - bot.x)
@@ -725,32 +736,34 @@ class Battlefield:
         ]
 
     def create_obstacles(self):
+        center_x = self.width / 2
+        center_y = self.height / 2
         return [
             {
                 "kind": "blockade",
-                "x": self.width * 0.59,
-                "y": self.height * 0.35,
+                "x": center_x + self.base_width * (0.59 - 0.5),
+                "y": center_y + self.base_height * (0.35 - 0.5),
                 "width": self.base_width * 0.20,
                 "height": 24,
             },
             {
                 "kind": "blockade",
-                "x": self.width * 0.23,
-                "y": self.height * 0.72,
+                "x": center_x + self.base_width * (0.23 - 0.5),
+                "y": center_y + self.base_height * (0.72 - 0.5),
                 "width": 24,
                 "height": self.base_height * 0.20,
             },
             {
                 "kind": "sandbag",
-                "x": self.width * 0.34,
-                "y": self.height * 0.57,
+                "x": center_x + self.base_width * (0.34 - 0.5),
+                "y": center_y + self.base_height * (0.57 - 0.5),
                 "width": self.base_width * 0.18,
                 "height": 18,
             },
             {
                 "kind": "sandbag",
-                "x": self.width * 0.79,
-                "y": self.height * 0.66,
+                "x": center_x + self.base_width * (0.79 - 0.5),
+                "y": center_y + self.base_height * (0.66 - 0.5),
                 "width": 18,
                 "height": self.base_height * 0.18,
             },
@@ -1653,9 +1666,146 @@ class Battlefield:
         self.root.after(FRAME_INTERVAL_MS, self.update)
 
 
+class MainMenu:
+    BACKGROUND = "#263522"
+    PANEL = "#34452a"
+    FOREGROUND = "#edf2df"
+    BUTTON = "#526d3c"
+
+    def __init__(self, root):
+        self.root = root
+        self.enemy_count_var = tk.IntVar(master=root, value=1)
+        self.root.title("RTS")
+        self.root.attributes("-fullscreen", False)
+        self.root.resizable(False, False)
+        screen_x = (root.winfo_screenwidth() - WINDOW_WIDTH) // 2
+        screen_y = (root.winfo_screenheight() - WINDOW_HEIGHT) // 2
+        self.root.geometry(
+            f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}+{screen_x}+{screen_y}"
+        )
+        self.show_main_menu()
+
+    def clear(self):
+        for widget in self.root.winfo_children():
+            widget.destroy()
+
+    def create_page(self, title, description):
+        self.clear()
+        self.root.configure(background=self.BACKGROUND)
+        panel = tk.Frame(
+            self.root,
+            background=self.PANEL,
+            padx=64,
+            pady=48,
+        )
+        panel.place(relx=0.5, rely=0.5, anchor="center")
+        tk.Label(
+            panel,
+            text=title,
+            background=self.PANEL,
+            foreground=self.FOREGROUND,
+            font=("TkDefaultFont", 30, "bold"),
+        ).pack(pady=(0, 12))
+        tk.Label(
+            panel,
+            text=description,
+            background=self.PANEL,
+            foreground=self.FOREGROUND,
+            font=("TkDefaultFont", 12),
+        ).pack(pady=(0, 24))
+        return panel
+
+    def create_button(self, parent, text, command):
+        button = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            background=self.BUTTON,
+            foreground=self.FOREGROUND,
+            activebackground="#607b47",
+            activeforeground="#ffffff",
+            font=("TkDefaultFont", 14, "bold"),
+            width=20,
+            padx=12,
+            pady=8,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        button.pack(pady=6)
+
+    def show_main_menu(self):
+        panel = self.create_page("RTS", "Island battlefield")
+        self.create_button(panel, "Start", self.start_game)
+        self.create_button(panel, "Settings", self.show_settings)
+
+    def show_settings(self):
+        panel = self.create_page("Settings", "Choose game options.")
+        self.create_enemy_count_option(panel)
+        for option_name in ("Game option 2", "Game option 3"):
+            self.create_placeholder_option(panel, option_name)
+        self.create_button(panel, "Back", self.show_main_menu)
+
+    def create_enemy_count_option(self, parent):
+        row = tk.Frame(parent, background=self.PANEL)
+        row.pack(fill="x", pady=6)
+        tk.Label(
+            row,
+            text="Number of enemies",
+            width=20,
+            anchor="w",
+            background=self.PANEL,
+            foreground=self.FOREGROUND,
+            font=("TkDefaultFont", 12),
+        ).pack(side="left", padx=(0, 20))
+        menu = tk.OptionMenu(
+            row,
+            self.enemy_count_var,
+            *range(1, len(BOT_SPAWN_POSITIONS) + 1),
+        )
+        menu.config(
+            background=self.BUTTON,
+            foreground=self.FOREGROUND,
+            activebackground="#607b47",
+            activeforeground="#ffffff",
+            highlightthickness=0,
+            width=8,
+        )
+        menu["menu"].config(
+            background=self.BUTTON,
+            foreground=self.FOREGROUND,
+            activebackground="#607b47",
+            activeforeground="#ffffff",
+        )
+        menu.pack(side="right")
+
+    def create_placeholder_option(self, parent, option_name):
+        row = tk.Frame(parent, background=self.PANEL)
+        row.pack(fill="x", pady=6)
+        tk.Label(
+            row,
+            text=option_name,
+            width=20,
+            anchor="w",
+            background=self.PANEL,
+            foreground=self.FOREGROUND,
+            font=("TkDefaultFont", 12),
+        ).pack(side="left", padx=(0, 20))
+        tk.Label(
+            row,
+            text="Coming soon",
+            background=self.PANEL,
+            foreground="#b7c1aa",
+            font=("TkDefaultFont", 11, "italic"),
+        ).pack(side="right")
+
+    def start_game(self):
+        self.clear()
+        Battlefield(self.root, enemy_count=self.enemy_count_var.get())
+
+
 def main():
     root = tk.Tk()
-    Battlefield(root)
+    MainMenu(root)
     root.mainloop()
 
 
