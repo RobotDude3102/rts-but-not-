@@ -7,17 +7,31 @@ from collections import deque
 
 WINDOW_WIDTH = 960
 WINDOW_HEIGHT = 640
-PLAYER_SPEED = 190
 TURN_SPEED = 2.8
 FRAME_INTERVAL_MS = 16
 PROJECTILE_SPEED = 520
 PROJECTILE_COOLDOWN = 0.22
 PROJECTILE_RADIUS = 3
 BOT_ATTACK_RANGE = 240
-BOT_MOVE_SPEED = 110
+BOT_TURN_SPEED = 2.8
+BOT_ACCELERATION = 360
 NAV_CELL_SIZE = 32
 BOT_RADIUS = 12
 PLAYER_RADIUS = 12
+UNIT_MAX_HEALTH = 100
+CLASS_MOVE_SPEED = {
+    "infantry": 190,
+    "scout": 240,
+    "heavy": 125,
+    "medic": 170,
+}
+CLASS_DAMAGE = {
+    "infantry": 25,
+    "scout": 15,
+    "heavy": 40,
+    "medic": 12,
+}
+SHADOW_LENGTH_MULTIPLIER = 3
 BOT_FIRE_COOLDOWNS = {
     "infantry": 0.65,
     "scout": 0.35,
@@ -176,6 +190,9 @@ class Bot:
         self.angle = 0
         self.class_name = class_name
         self.ai = ai
+        self.health = UNIT_MAX_HEALTH
+        self.vx = 0.0
+        self.vy = 0.0
         self.last_shot = -BOT_FIRE_COOLDOWNS[class_name]
         self.path = []
         self.path_target = None
@@ -188,9 +205,53 @@ class BotAI:
 
 
 class RiflemanAI(BotAI):
+    @staticmethod
+    def turn_toward(bot, target_angle, elapsed):
+        difference = (target_angle - bot.angle + math.pi) % math.tau - math.pi
+        max_turn = BOT_TURN_SPEED * elapsed
+        bot.angle += max(-max_turn, min(max_turn, difference))
+
+    @staticmethod
+    def ease_velocity(bot, target_vx, target_vy, elapsed, max_speed):
+        delta_x = target_vx - bot.vx
+        delta_y = target_vy - bot.vy
+        delta_speed = math.hypot(delta_x, delta_y)
+        max_change = BOT_ACCELERATION * elapsed
+        if delta_speed > max_change:
+            scale = max_change / delta_speed
+            delta_x *= scale
+            delta_y *= scale
+        bot.vx += delta_x
+        bot.vy += delta_y
+
+        speed = math.hypot(bot.vx, bot.vy)
+        if speed > max_speed:
+            bot.vx *= max_speed / speed
+            bot.vy *= max_speed / speed
+
+    @staticmethod
+    def move_with_velocity(bot, battlefield, elapsed):
+        next_x = bot.x + bot.vx * elapsed
+        next_y = bot.y + bot.vy * elapsed
+        if battlefield.segment_is_clear(
+            bot.x, bot.y, next_x, next_y, BOT_RADIUS
+        ):
+            bot.x = next_x
+            bot.y = next_y
+            return True
+        else:
+            bot.vx = 0
+            bot.vy = 0
+            return False
+
     def update(self, bot, battlefield, elapsed, now):
+        move_speed = battlefield.unit_move_speed(
+            bot.class_name, bot.x, bot.y
+        )
         target = battlefield.find_nearest_enemy(bot.team, bot.x, bot.y)
         if target is None:
+            self.ease_velocity(bot, 0, 0, elapsed, move_speed)
+            self.move_with_velocity(bot, battlefield, elapsed)
             return
 
         target_x, target_y = target
@@ -198,6 +259,8 @@ class RiflemanAI(BotAI):
         dy = target_y - bot.y
         distance = math.hypot(dx, dy)
         if distance == 0:
+            self.ease_velocity(bot, 0, 0, elapsed, move_speed)
+            self.move_with_velocity(bot, battlefield, elapsed)
             return
 
         if distance <= BOT_ATTACK_RANGE and battlefield.segment_is_clear(
@@ -205,10 +268,19 @@ class RiflemanAI(BotAI):
         ):
             bot.path.clear()
             bot.path_target = None
-            bot.angle = math.atan2(dy, dx)
-            if now - bot.last_shot >= BOT_FIRE_COOLDOWNS[bot.class_name]:
+            self.ease_velocity(bot, 0, 0, elapsed, move_speed)
+            self.move_with_velocity(bot, battlefield, elapsed)
+            target_angle = math.atan2(dy, dx)
+            self.turn_toward(bot, target_angle, elapsed)
+            aim_error = abs(
+                (target_angle - bot.angle + math.pi) % math.tau - math.pi
+            )
+            if (
+                aim_error < 0.15
+                and now - bot.last_shot >= BOT_FIRE_COOLDOWNS[bot.class_name]
+            ):
                 battlefield.spawn_projectile(
-                    bot.x, bot.y, bot.angle, bot.class_name
+                    bot.x, bot.y, bot.angle, bot.class_name, bot.team
                 )
                 bot.last_shot = now
             return
@@ -220,34 +292,38 @@ class RiflemanAI(BotAI):
             bot.next_path_update = now + 0.5
 
         if not bot.path:
+            self.ease_velocity(bot, 0, 0, elapsed, move_speed)
+            self.move_with_velocity(bot, battlefield, elapsed)
             return
+
+        while len(bot.path) > 1 and battlefield.segment_is_clear(
+            bot.x, bot.y, *bot.path[1], BOT_RADIUS
+        ):
+            bot.path.pop(0)
 
         waypoint_x, waypoint_y = bot.path[0]
         dx = waypoint_x - bot.x
         dy = waypoint_y - bot.y
         waypoint_distance = math.hypot(dx, dy)
-        move_speed = BOT_MOVE_SPEED * battlefield.terrain_speed_multiplier(
-            bot.x, bot.y
-        )
-        if waypoint_distance <= max(move_speed * elapsed, 4):
+        if waypoint_distance <= 4:
             bot.path.pop(0)
             if not bot.path:
+                self.ease_velocity(bot, 0, 0, elapsed, move_speed)
+                self.move_with_velocity(bot, battlefield, elapsed)
                 return
             waypoint_x, waypoint_y = bot.path[0]
             dx = waypoint_x - bot.x
             dy = waypoint_y - bot.y
             waypoint_distance = math.hypot(dx, dy)
 
-        bot.angle = math.atan2(dy, dx)
-        travel = min(move_speed * elapsed, waypoint_distance)
-        next_x = bot.x + dx / waypoint_distance * travel
-        next_y = bot.y + dy / waypoint_distance * travel
-        if battlefield.segment_is_clear(
-            bot.x, bot.y, next_x, next_y, BOT_RADIUS
-        ):
-            bot.x = next_x
-            bot.y = next_y
-        else:
+        desired_angle = math.atan2(dy, dx)
+        self.turn_toward(bot, desired_angle, elapsed)
+        slow_radius = NAV_CELL_SIZE * 1.5
+        desired_speed = move_speed * min(1.0, waypoint_distance / slow_radius)
+        desired_vx = math.cos(desired_angle) * desired_speed
+        desired_vy = math.sin(desired_angle) * desired_speed
+        self.ease_velocity(bot, desired_vx, desired_vy, elapsed, move_speed)
+        if not self.move_with_velocity(bot, battlefield, elapsed):
             bot.path.clear()
             bot.next_path_update = 0
 
@@ -273,6 +349,7 @@ class Battlefield:
         self.x = self.width / 2
         self.y = self.height / 2
         self.angle = -math.pi / 2
+        self.player_health = UNIT_MAX_HEALTH
         self.keys_down = set()
         self.last_frame = time.perf_counter()
         self.projectiles = []
@@ -296,11 +373,22 @@ class Battlefield:
         self.team_var = tk.StringVar(value="Team 1")
         self.class_var = tk.StringVar(value="Infantry")
         self.create_selection_menus()
+        self.death_item = self.canvas.create_text(
+            self.width / 2,
+            self.height / 2,
+            text="UNIT DESTROYED",
+            fill="#f3d9bd",
+            font=("TkDefaultFont", 26, "bold"),
+            state=tk.HIDDEN,
+            tags="hud",
+        )
 
         self.draw_terrain()
         self.draw_obstacles()
         self.draw_bots()
         self.draw_player()
+        self.shadow_items = []
+        self.update_shadows()
 
         root.bind("<KeyPress>", self.on_key_press)
         root.bind("<KeyRelease>", self.on_key_release)
@@ -387,6 +475,7 @@ class Battlefield:
                     bot.x, bot.y = self.cell_center(cell)
         self.canvas.delete("terrain")
         self.canvas.delete("obstacles")
+        self.canvas.coords(self.death_item, width / 2, height / 2)
         self.draw_terrain()
         self.draw_obstacles()
         self.draw_bots()
@@ -582,6 +671,77 @@ class Battlefield:
                     tags="obstacles",
                 )
 
+    def obstacle_shadow_polygon(self, obstacle):
+        half_width = obstacle["width"] / 2
+        half_height = obstacle["height"] / 2
+        corners = (
+            (obstacle["x"] - half_width, obstacle["y"] - half_height),
+            (obstacle["x"] + half_width, obstacle["y"] - half_height),
+            (obstacle["x"] + half_width, obstacle["y"] + half_height),
+            (obstacle["x"] - half_width, obstacle["y"] + half_height),
+        )
+        corner_angles = sorted(
+            (
+                math.atan2(y - self.y, x - self.x),
+                (x, y),
+            )
+            for x, y in corners
+        )
+        gaps = []
+        for index, (angle, _) in enumerate(corner_angles):
+            next_index = (index + 1) % len(corner_angles)
+            next_angle = corner_angles[next_index][0]
+            if next_index == 0:
+                next_angle += math.tau
+            gaps.append((next_angle - angle, index, next_index))
+
+        _, gap_start, gap_end = max(gaps)
+        near_start = corner_angles[gap_start][1]
+        near_end = corner_angles[gap_end][1]
+        shadow_length = math.hypot(self.width, self.height) * SHADOW_LENGTH_MULTIPLIER
+
+        def project(corner):
+            dx = corner[0] - self.x
+            dy = corner[1] - self.y
+            distance = math.hypot(dx, dy)
+            if distance == 0:
+                return corner
+            scale = (distance + shadow_length) / distance
+            return self.x + dx * scale, self.y + dy * scale
+
+        far_start = project(near_start)
+        far_end = project(near_end)
+        return (*near_start, *near_end, *far_end, *far_start)
+
+    def update_shadows(self):
+        if not hasattr(self, "shadow_items"):
+            self.shadow_items = []
+        while len(self.shadow_items) < len(self.obstacles):
+            self.shadow_items.append(
+                self.canvas.create_polygon(
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    fill="#172019",
+                    stipple="gray50",
+                    outline="",
+                    tags="vision_shadow",
+                )
+            )
+
+        for item, obstacle in zip(self.shadow_items, self.obstacles):
+            self.canvas.coords(item, *self.obstacle_shadow_polygon(obstacle))
+
+        self.canvas.tag_raise("vision_shadow")
+        self.canvas.tag_raise("player")
+        self.canvas.tag_raise("projectile")
+        self.canvas.tag_raise("hud")
+
     def navigation_cell(self, x, y):
         columns = max(1, math.ceil(self.width / NAV_CELL_SIZE))
         rows = max(1, math.ceil(self.height / NAV_CELL_SIZE))
@@ -622,6 +782,9 @@ class Battlefield:
             if normalized_x**2 + normalized_y**2 <= 1:
                 multiplier = min(multiplier, zone["speed"])
         return multiplier
+
+    def unit_move_speed(self, class_name, x, y):
+        return CLASS_MOVE_SPEED[class_name] * self.terrain_speed_multiplier(x, y)
 
     def is_cell_walkable(self, cell):
         x, y = self.cell_center(cell)
@@ -784,6 +947,9 @@ class Battlefield:
         )
 
     def draw_player(self):
+        if self.player_health <= 0:
+            self.hide_unit("player")
+            return
         self.draw_unit(
             self.x,
             self.y,
@@ -791,15 +957,26 @@ class Battlefield:
             self.team_var.get(),
             self.class_var.get().lower(),
             "player",
+            self.player_health,
         )
 
     def draw_bots(self):
-        for index, bot in enumerate(self.bots):
+        for bot in self.bots:
             self.draw_unit(
-                bot.x, bot.y, bot.angle, bot.team, bot.class_name, f"bot-{index}"
+                bot.x,
+                bot.y,
+                bot.angle,
+                bot.team,
+                bot.class_name,
+                self.bot_canvas_tag(bot),
+                bot.health,
             )
 
-    def draw_unit(self, x, y, angle, team, class_name, tag):
+    @staticmethod
+    def bot_canvas_tag(bot):
+        return f"bot-{id(bot)}"
+
+    def draw_unit(self, x, y, angle, team, class_name, tag, health):
         self.visible_unit_items[tag] = set()
         palette = TEAM_PALETTES[team]
         shape = CLASS_SHAPES[class_name]
@@ -933,10 +1110,47 @@ class Battlefield:
                 outline="",
             )
 
+        health_ratio = max(0.0, health / UNIT_MAX_HEALTH)
+        bar_width = 24
+        bar_y = y - shadow_height - 8
+        self.draw_canvas_item(
+            tag,
+            "health-background",
+            "rectangle",
+            (
+                x - bar_width / 2,
+                bar_y - 2,
+                x + bar_width / 2,
+                bar_y + 2,
+            ),
+            fill="#20251d",
+            outline="",
+        )
+        self.draw_canvas_item(
+            tag,
+            "health-fill",
+            "rectangle",
+            (
+                x - bar_width / 2,
+                bar_y - 2,
+                x - bar_width / 2 + bar_width * health_ratio,
+                bar_y + 2,
+            ),
+            fill="#8bc66b" if health_ratio > 0.35 else "#d96d59",
+            outline="",
+        )
+
         visible_items = self.visible_unit_items[tag]
         for name, item in self.unit_items[tag].items():
             options = self.unit_item_options[tag][name]
             if name not in visible_items and options["state"] != tk.HIDDEN:
+                self.canvas.itemconfigure(item, state=tk.HIDDEN)
+                options["state"] = tk.HIDDEN
+
+    def hide_unit(self, tag):
+        for name, item in self.unit_items.get(tag, {}).items():
+            options = self.unit_item_options[tag][name]
+            if options["state"] != tk.HIDDEN:
                 self.canvas.itemconfigure(item, state=tk.HIDDEN)
                 options["state"] = tk.HIDDEN
 
@@ -949,10 +1163,11 @@ class Battlefield:
             self.y,
             self.angle,
             self.class_var.get().lower(),
+            self.team_var.get(),
         )
         self.last_shot = now
 
-    def spawn_projectile(self, x, y, angle, class_name):
+    def spawn_projectile(self, x, y, angle, class_name, team):
         shape = CLASS_SHAPES[class_name]
         muzzle_x, muzzle_y = self.unit_point(
             x, y, angle, shape["barrel_end"], 0
@@ -975,19 +1190,69 @@ class Battlefield:
                 "vx": math.cos(angle) * PROJECTILE_SPEED,
                 "vy": math.sin(angle) * PROJECTILE_SPEED,
                 "life": 3.0,
+                "team": team,
+                "damage": CLASS_DAMAGE[class_name],
             }
         )
 
     def find_nearest_enemy(self, team, x, y):
         targets = []
-        if self.team_var.get() != team:
+        if self.player_health > 0 and self.team_var.get() != team:
             targets.append((self.x, self.y))
         targets.extend(
-            (bot.x, bot.y) for bot in self.bots if bot.team != team
+            (bot.x, bot.y)
+            for bot in self.bots
+            if bot.health > 0 and bot.team != team
         )
         if not targets:
             return None
         return min(targets, key=lambda target: math.hypot(target[0] - x, target[1] - y))
+
+    def find_projectile_hit(self, projectile, x1, y1, x2, y2):
+        segment_x = x2 - x1
+        segment_y = y2 - y1
+        segment_length_squared = segment_x**2 + segment_y**2
+        targets = []
+        if self.player_health > 0 and self.team_var.get() != projectile["team"]:
+            targets.append((self, self.x, self.y, PLAYER_RADIUS))
+        targets.extend(
+            (bot, bot.x, bot.y, BOT_RADIUS)
+            for bot in self.bots
+            if bot.health > 0 and bot.team != projectile["team"]
+        )
+
+        hits = []
+        for unit, target_x, target_y, radius in targets:
+            if segment_length_squared == 0:
+                fraction = 0.0
+            else:
+                fraction = (
+                    (target_x - x1) * segment_x + (target_y - y1) * segment_y
+                ) / segment_length_squared
+                fraction = max(0.0, min(1.0, fraction))
+            closest_x = x1 + fraction * segment_x
+            closest_y = y1 + fraction * segment_y
+            hit_radius = radius + PROJECTILE_RADIUS
+            if math.hypot(target_x - closest_x, target_y - closest_y) <= hit_radius:
+                hits.append((fraction, unit))
+
+        if not hits:
+            return None
+        _, unit = min(hits, key=lambda hit: hit[0])
+        return unit
+
+    def apply_damage(self, unit, damage):
+        if unit is self:
+            self.player_health = max(0, self.player_health - damage)
+            if self.player_health == 0:
+                self.hide_unit("player")
+                self.canvas.itemconfigure(self.death_item, state=tk.NORMAL)
+            return
+
+        unit.health = max(0, unit.health - damage)
+        if unit.health == 0:
+            self.hide_unit(self.bot_canvas_tag(unit))
+            self.bots.remove(unit)
 
     def update_projectiles(self, elapsed):
         remaining = []
@@ -1011,6 +1276,14 @@ class Battlefield:
                 self.canvas.delete(projectile["item"])
                 continue
 
+            hit = self.find_projectile_hit(
+                projectile, old_x, old_y, next_x, next_y
+            )
+            if hit is not None:
+                self.apply_damage(hit, projectile["damage"])
+                self.canvas.delete(projectile["item"])
+                continue
+
             projectile["x"] = next_x
             projectile["y"] = next_y
             self.canvas.coords(
@@ -1028,43 +1301,48 @@ class Battlefield:
         elapsed = min(now - self.last_frame, 0.05)
         self.last_frame = now
 
-        if "a" in self.keys_down:
-            self.angle -= TURN_SPEED * elapsed
-        if "d" in self.keys_down:
-            self.angle += TURN_SPEED * elapsed
+        if self.player_health > 0:
+            if "a" in self.keys_down:
+                self.angle -= TURN_SPEED * elapsed
+            if "d" in self.keys_down:
+                self.angle += TURN_SPEED * elapsed
 
-        movement = 0
-        if "w" in self.keys_down:
-            movement += PLAYER_SPEED * elapsed
-        if "s" in self.keys_down:
-            movement -= PLAYER_SPEED * elapsed
-
-        movement *= self.terrain_speed_multiplier(self.x, self.y)
-        next_x = self.x + math.cos(self.angle) * movement
-        next_y = self.y + math.sin(self.angle) * movement
-        if self.segment_is_clear(self.x, self.y, next_x, next_y, PLAYER_RADIUS):
-            self.x = next_x
-            self.y = next_y
-        else:
+            movement = 0
+            player_speed = self.unit_move_speed(
+                self.class_var.get().lower(), self.x, self.y
+            )
+            if "w" in self.keys_down:
+                movement += player_speed * elapsed
+            if "s" in self.keys_down:
+                movement -= player_speed * elapsed
+            next_x = self.x + math.cos(self.angle) * movement
+            next_y = self.y + math.sin(self.angle) * movement
             if self.segment_is_clear(
-                self.x, self.y, next_x, self.y, PLAYER_RADIUS
+                self.x, self.y, next_x, next_y, PLAYER_RADIUS
             ):
                 self.x = next_x
-            if self.segment_is_clear(
-                self.x, self.y, self.x, next_y, PLAYER_RADIUS
-            ):
                 self.y = next_y
-        self.x = max(14, min(self.width - 14, self.x))
-        self.y = max(14, min(self.height - 14, self.y))
+            else:
+                if self.segment_is_clear(
+                    self.x, self.y, next_x, self.y, PLAYER_RADIUS
+                ):
+                    self.x = next_x
+                if self.segment_is_clear(
+                    self.x, self.y, self.x, next_y, PLAYER_RADIUS
+                ):
+                    self.y = next_y
+            self.x = max(14, min(self.width - 14, self.x))
+            self.y = max(14, min(self.height - 14, self.y))
 
-        if "space" in self.keys_down or "button-1" in self.keys_down:
-            self.shoot(now)
+            if "space" in self.keys_down or "button-1" in self.keys_down:
+                self.shoot(now)
 
         for bot in self.bots:
             bot.ai.update(bot, self, elapsed, now)
         self.draw_bots()
         self.draw_player()
         self.update_projectiles(elapsed)
+        self.update_shadows()
         self.root.after(FRAME_INTERVAL_MS, self.update)
 
 
