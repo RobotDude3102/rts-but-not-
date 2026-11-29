@@ -10,7 +10,11 @@ helmet, backpack, and rifle.
 python3 main.py
 ```
 
-Use **W/S** to move forward or backward and **A/D** to turn. The player marker
-turns with the controls, and movement follows the direction it is facing. Use
-the **Team** and **Class** dropdowns in the top-right to change the player's
-team colors and unit model.
+Use **W/S** to move forward or backward and **A/D** to turn. Press **Space** or
+**left-click** to fire projectiles from the gun barrel. Use the **Team** and
+**Class** dropdowns in the top-right to change the player's team colors and
+unit model.
+
+Bots use a replaceable AI behavior. The default rifleman behavior seeks the
+nearest unit on another team, moves toward it until in range, then stops and
+fires. Bots on the same team ignore each other.

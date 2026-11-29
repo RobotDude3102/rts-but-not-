@@ -8,6 +8,12 @@ WINDOW_HEIGHT = 640
 PLAYER_SPEED = 190
 TURN_SPEED = 2.8
 FRAME_INTERVAL_MS = 16
+PROJECTILE_SPEED = 520
+PROJECTILE_COOLDOWN = 0.22
+PROJECTILE_RADIUS = 3
+BOT_ATTACK_RANGE = 240
+BOT_MOVE_SPEED = 110
+BOT_PROJECTILE_COOLDOWN = 0.65
 
 TEAM_PALETTES = {
     "Team 1": {
@@ -152,6 +158,51 @@ CLASS_SHAPES = {
 }
 
 
+class Bot:
+    def __init__(self, team, x, y, ai):
+        self.team = team
+        self.x = x
+        self.y = y
+        self.angle = 0
+        self.class_name = "infantry"
+        self.ai = ai
+        self.last_shot = -BOT_PROJECTILE_COOLDOWN
+
+
+class BotAI:
+    def update(self, bot, battlefield, elapsed, now):
+        raise NotImplementedError
+
+
+class RiflemanAI(BotAI):
+    def update(self, bot, battlefield, elapsed, now):
+        target = battlefield.find_nearest_enemy(bot.team, bot.x, bot.y)
+        if target is None:
+            return
+
+        target_x, target_y = target
+        dx = target_x - bot.x
+        dy = target_y - bot.y
+        distance = math.hypot(dx, dy)
+        if distance == 0:
+            return
+
+        bot.angle = math.atan2(dy, dx)
+        if distance <= BOT_ATTACK_RANGE:
+            if now - bot.last_shot >= BOT_PROJECTILE_COOLDOWN:
+                battlefield.spawn_projectile(
+                    bot.x, bot.y, bot.angle, bot.class_name
+                )
+                bot.last_shot = now
+            return
+
+        travel = min(BOT_MOVE_SPEED * elapsed, distance - BOT_ATTACK_RANGE)
+        bot.x += dx / distance * travel
+        bot.y += dy / distance * travel
+        bot.x = max(14, min(battlefield.width - 14, bot.x))
+        bot.y = max(14, min(battlefield.height - 14, bot.y))
+
+
 class Battlefield:
     def __init__(self, root):
         self.root = root
@@ -175,16 +226,27 @@ class Battlefield:
         self.angle = -math.pi / 2
         self.keys_down = set()
         self.last_frame = time.perf_counter()
+        self.projectiles = []
+        self.last_shot = -PROJECTILE_COOLDOWN
+        self.bots = [
+            Bot("Team 1", self.width * 0.28, self.height * 0.30, RiflemanAI()),
+            Bot("Team 2", self.width * 0.72, self.height * 0.28, RiflemanAI()),
+            Bot("Team 3", self.width * 0.72, self.height * 0.72, RiflemanAI()),
+            Bot("Team 4", self.width * 0.28, self.height * 0.72, RiflemanAI()),
+        ]
 
         self.team_var = tk.StringVar(value="Team 1")
         self.class_var = tk.StringVar(value="Infantry")
         self.create_selection_menus()
 
         self.draw_terrain()
+        self.draw_bots()
         self.draw_player()
 
         root.bind("<KeyPress>", self.on_key_press)
         root.bind("<KeyRelease>", self.on_key_release)
+        self.canvas.bind("<ButtonPress-1>", self.on_mouse_press)
+        self.canvas.bind("<ButtonRelease-1>", self.on_mouse_release)
         root.protocol("WM_DELETE_WINDOW", root.destroy)
         root.attributes("-fullscreen", True)
         root.focus_set()
@@ -247,8 +309,12 @@ class Battlefield:
         self.canvas.config(width=width, height=height)
         self.x = max(14, min(width - 14, self.x))
         self.y = max(14, min(height - 14, self.y))
+        for bot in self.bots:
+            bot.x = max(14, min(width - 14, bot.x))
+            bot.y = max(14, min(height - 14, bot.y))
         self.canvas.delete("terrain")
         self.draw_terrain()
+        self.draw_bots()
         self.draw_player()
 
     def draw_terrain(self):
@@ -265,7 +331,7 @@ class Battlefield:
             16,
             16,
             anchor="nw",
-            text="W/S: move    A/D: turn",
+            text="W/S: move    A/D: turn    Space/Left click: fire",
             fill="#edf2df",
             font=("TkDefaultFont", 12, "bold"),
             tags="terrain",
@@ -283,77 +349,114 @@ class Battlefield:
     def on_key_release(self, event):
         self.keys_down.discard(event.keysym.lower())
 
+    def on_mouse_press(self, _event):
+        self.keys_down.add("button-1")
+
+    def on_mouse_release(self, _event):
+        self.keys_down.discard("button-1")
+
     def player_point(self, local_x, local_y):
-        cos_angle = math.cos(self.angle)
-        sin_angle = math.sin(self.angle)
+        return self.unit_point(self.x, self.y, self.angle, local_x, local_y)
+
+    def unit_point(self, x, y, angle, local_x, local_y):
+        cos_angle = math.cos(angle)
+        sin_angle = math.sin(angle)
         return (
-            self.x + local_x * cos_angle - local_y * sin_angle,
-            self.y + local_x * sin_angle + local_y * cos_angle,
+            x + local_x * cos_angle - local_y * sin_angle,
+            y + local_x * sin_angle + local_y * cos_angle,
         )
 
-    def player_polygon(self, points, fill, outline):
+    def unit_polygon(self, points, fill, outline, x, y, angle, tag):
         coords = [
             coord
             for point in points
-            for coord in self.player_point(*point)
+            for coord in self.unit_point(x, y, angle, *point)
         ]
         self.canvas.create_polygon(
-            *coords, fill=fill, outline=outline, width=1, tags="player"
+            *coords, fill=fill, outline=outline, width=1, tags=tag
         )
 
     def draw_player(self):
-        self.canvas.delete("player")
-        palette = TEAM_PALETTES[self.team_var.get()]
-        shape = CLASS_SHAPES[self.class_var.get().lower()]
+        self.draw_unit(
+            self.x,
+            self.y,
+            self.angle,
+            self.team_var.get(),
+            self.class_var.get().lower(),
+            "player",
+        )
+
+    def draw_bots(self):
+        self.canvas.delete("bot")
+        for bot in self.bots:
+            self.draw_unit(
+                bot.x, bot.y, bot.angle, bot.team, bot.class_name, "bot"
+            )
+
+    def draw_unit(self, x, y, angle, team, class_name, tag):
+        palette = TEAM_PALETTES[team]
+        shape = CLASS_SHAPES[class_name]
         shadow_width, shadow_height = shape["shadow"]
         self.canvas.create_oval(
-            self.x - shadow_width,
-            self.y - shadow_height,
-            self.x + shadow_width,
-            self.y + shadow_height,
+            x - shadow_width,
+            y - shadow_height,
+            x + shadow_width,
+            y + shadow_height,
             fill=palette["shadow"],
             outline="",
-            tags="player",
+            tags=tag,
         )
         self.canvas.create_oval(
-            self.x - 20,
-            self.y - 20,
-            self.x + 20,
-            self.y + 20,
+            x - 20,
+            y - 20,
+            x + 20,
+            y + 20,
             outline=palette["ring"],
             width=1,
-            tags="player",
+            tags=tag,
         )
 
         for track in shape["tracks"]:
-            self.player_polygon(track, palette["track"], palette["track_outline"])
-        self.player_polygon(shape["side"], palette["side"], palette["outline"])
-        self.player_polygon(shape["body"], palette["body"], palette["outline"])
+            self.unit_polygon(
+                track, palette["track"], palette["track_outline"], x, y, angle, tag
+            )
+        self.unit_polygon(
+            shape["side"], palette["side"], palette["outline"], x, y, angle, tag
+        )
+        self.unit_polygon(
+            shape["body"], palette["body"], palette["outline"], x, y, angle, tag
+        )
         for detail in shape["details"]:
-            self.player_polygon(
-                detail, palette["detail"], palette["detail_outline"]
+            self.unit_polygon(
+                detail,
+                palette["detail"],
+                palette["detail_outline"],
+                x,
+                y,
+                angle,
+                tag,
             )
 
-        gun_start = self.player_point(5, 0)
-        gun_end = self.player_point(shape["gun_end"], 0)
-        barrel_end = self.player_point(shape["barrel_end"], 0)
+        gun_start = self.unit_point(x, y, angle, 5, 0)
+        gun_end = self.unit_point(x, y, angle, shape["gun_end"], 0)
+        barrel_end = self.unit_point(x, y, angle, shape["barrel_end"], 0)
         self.canvas.create_line(
             *gun_start,
             *gun_end,
             fill=palette["gun"],
             width=shape["gun_width"],
             capstyle=tk.ROUND,
-            tags="player",
+            tags=tag,
         )
         self.canvas.create_line(
             *gun_end,
             *barrel_end,
             fill=palette["track_outline"],
             width=2,
-            tags="player",
+            tags=tag,
         )
 
-        helmet_x, helmet_y = self.player_point(5, 0)
+        helmet_x, helmet_y = self.unit_point(x, y, angle, 5, 0)
         helmet_radius = shape["helmet_radius"]
         self.canvas.create_oval(
             helmet_x - helmet_radius,
@@ -363,10 +466,10 @@ class Battlefield:
             fill=palette["helmet"],
             outline=palette["outline"],
             width=1,
-            tags="player",
+            tags=tag,
         )
-        if self.class_var.get().lower() == "medic":
-            center_x, center_y = self.player_point(-4, 0)
+        if class_name == "medic":
+            center_x, center_y = self.unit_point(x, y, angle, -4, 0)
             for start, end in (
                 ((center_x - 3, center_y), (center_x + 3, center_y)),
                 ((center_x, center_y - 3), (center_x, center_y + 3)),
@@ -376,10 +479,10 @@ class Battlefield:
                     *end,
                     fill=palette["mark"],
                     width=1.5,
-                    tags="player",
+                    tags=tag,
                 )
         else:
-            patch_x, patch_y = self.player_point(-4, 0)
+            patch_x, patch_y = self.unit_point(x, y, angle, -4, 0)
             self.canvas.create_oval(
                 patch_x - 2,
                 patch_y - 2,
@@ -387,8 +490,86 @@ class Battlefield:
                 patch_y + 2,
                 fill=palette["mark"],
                 outline="",
-                tags="player",
+                tags=tag,
             )
+
+    def shoot(self, now):
+        if now - self.last_shot < PROJECTILE_COOLDOWN:
+            return
+
+        self.spawn_projectile(
+            self.x,
+            self.y,
+            self.angle,
+            self.class_var.get().lower(),
+        )
+        self.last_shot = now
+
+    def spawn_projectile(self, x, y, angle, class_name):
+        shape = CLASS_SHAPES[class_name]
+        muzzle_x, muzzle_y = self.unit_point(
+            x, y, angle, shape["barrel_end"], 0
+        )
+        projectile = self.canvas.create_oval(
+            muzzle_x - PROJECTILE_RADIUS,
+            muzzle_y - PROJECTILE_RADIUS,
+            muzzle_x + PROJECTILE_RADIUS,
+            muzzle_y + PROJECTILE_RADIUS,
+            fill="#f5df74",
+            outline="#fff4b0",
+            width=1,
+            tags="projectile",
+        )
+        self.projectiles.append(
+            {
+                "item": projectile,
+                "x": muzzle_x,
+                "y": muzzle_y,
+                "vx": math.cos(angle) * PROJECTILE_SPEED,
+                "vy": math.sin(angle) * PROJECTILE_SPEED,
+                "life": 3.0,
+            }
+        )
+
+    def find_nearest_enemy(self, team, x, y):
+        targets = []
+        if self.team_var.get() != team:
+            targets.append((self.x, self.y))
+        targets.extend(
+            (bot.x, bot.y) for bot in self.bots if bot.team != team
+        )
+        if not targets:
+            return None
+        return min(targets, key=lambda target: math.hypot(target[0] - x, target[1] - y))
+
+    def update_projectiles(self, elapsed):
+        remaining = []
+        for projectile in self.projectiles:
+            projectile["x"] += projectile["vx"] * elapsed
+            projectile["y"] += projectile["vy"] * elapsed
+            projectile["life"] -= elapsed
+
+            x = projectile["x"]
+            y = projectile["y"]
+            if (
+                projectile["life"] <= 0
+                or x < -PROJECTILE_RADIUS
+                or x > self.width + PROJECTILE_RADIUS
+                or y < -PROJECTILE_RADIUS
+                or y > self.height + PROJECTILE_RADIUS
+            ):
+                self.canvas.delete(projectile["item"])
+                continue
+
+            self.canvas.coords(
+                projectile["item"],
+                x - PROJECTILE_RADIUS,
+                y - PROJECTILE_RADIUS,
+                x + PROJECTILE_RADIUS,
+                y + PROJECTILE_RADIUS,
+            )
+            remaining.append(projectile)
+        self.projectiles = remaining
 
     def update(self):
         now = time.perf_counter()
@@ -411,7 +592,14 @@ class Battlefield:
         self.x = max(14, min(self.width - 14, self.x))
         self.y = max(14, min(self.height - 14, self.y))
 
+        if "space" in self.keys_down or "button-1" in self.keys_down:
+            self.shoot(now)
+
+        for bot in self.bots:
+            bot.ai.update(bot, self, elapsed, now)
+        self.draw_bots()
         self.draw_player()
+        self.update_projectiles(elapsed)
         self.root.after(FRAME_INTERVAL_MS, self.update)
 
 
