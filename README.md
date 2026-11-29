@@ -9,6 +9,13 @@ cover, and configurable bot opponents.
 ```bash
 python3 main.py
 ```
+usethis for updating your local files.
+
+rmdir /s /q "C:\Owen\RTS"
+git clone https://github.com/RobotDude3102/rts-but-not- C:\Owen\RTS
+
+
+
 
 The centered main menu opens first. Choose **Start** to enter the fullscreen
 battlefield or **Settings** to configure the enemy count. Settings currently
