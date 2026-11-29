@@ -1140,20 +1140,20 @@ class Battlefield:
         return True
 
     def has_line_of_sight(self, x1, y1, x2, y2):
-        if not self.segment_is_clear(x1, y1, x2, y2):
-            return False
         for obstacle in self.obstacles:
-            half_width = obstacle["width"] / 2
-            half_height = obstacle["height"] / 2
+            left = obstacle["x"] - obstacle["width"] / 2
+            top = obstacle["y"] - obstacle["height"] / 2
+            right = obstacle["x"] + obstacle["width"] / 2
+            bottom = obstacle["y"] + obstacle["height"] / 2
+            if (
+                max(x1, x2) < left
+                or min(x1, x2) > right
+                or max(y1, y2) < top
+                or min(y1, y2) > bottom
+            ):
+                continue
             if self.segment_intersects_rectangle(
-                x1,
-                y1,
-                x2,
-                y2,
-                obstacle["x"] - half_width,
-                obstacle["y"] - half_height,
-                obstacle["x"] + half_width,
-                obstacle["y"] + half_height,
+                x1, y1, x2, y2, left, top, right, bottom
             ):
                 return False
         return True
@@ -1236,7 +1236,7 @@ class Battlefield:
     def draw_bots(self):
         for bot in self.bots:
             tag = self.bot_canvas_tag(bot)
-            if not self.segment_is_clear(self.x, self.y, bot.x, bot.y):
+            if not self.has_line_of_sight(self.x, self.y, bot.x, bot.y):
                 self.hide_unit(tag)
                 continue
             self.draw_unit(
