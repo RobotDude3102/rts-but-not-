@@ -19,6 +19,7 @@ NAV_CELL_SIZE = 32
 BOT_RADIUS = 12
 PLAYER_RADIUS = 12
 UNIT_MAX_HEALTH = 100
+SHADOW_UPDATE_DISTANCE = 6
 CLASS_MOVE_SPEED = {
     "infantry": 190,
     "scout": 240,
@@ -360,6 +361,8 @@ class Battlefield:
         self.visible_unit_items = {}
         self.terrain_zones = self.create_terrain_zones()
         self.obstacles = self.create_obstacles()
+        self.shadow_items = []
+        self.shadow_origin = None
         self.bots = [
             Bot(
                 "Team 2",
@@ -387,7 +390,6 @@ class Battlefield:
         self.draw_obstacles()
         self.draw_bots()
         self.draw_player()
-        self.shadow_items = []
         self.update_shadows()
 
         root.bind("<KeyPress>", self.on_key_press)
@@ -436,6 +438,7 @@ class Battlefield:
 
     def on_selection_change(self, _value):
         self.draw_player()
+        self.raise_render_layers()
 
     def set_fullscreen(self, enabled):
         self.fullscreen = enabled
@@ -480,6 +483,7 @@ class Battlefield:
         self.draw_obstacles()
         self.draw_bots()
         self.draw_player()
+        self.update_shadows(force=True)
 
     def draw_terrain(self):
         for zone in self.terrain_zones:
@@ -711,11 +715,55 @@ class Battlefield:
 
         far_start = project(near_start)
         far_end = project(near_end)
-        return (*near_start, *near_end, *far_end, *far_start)
 
-    def update_shadows(self):
-        if not hasattr(self, "shadow_items"):
-            self.shadow_items = []
+        polygon = [near_start, near_end, far_end, far_start]
+        boundaries = (
+            ("left", 0),
+            ("right", self.width),
+            ("top", 0),
+            ("bottom", self.height),
+        )
+        for boundary, value in boundaries:
+            if not polygon:
+                break
+
+            def inside(point):
+                if boundary == "left":
+                    return point[0] >= value
+                if boundary == "right":
+                    return point[0] <= value
+                if boundary == "top":
+                    return point[1] >= value
+                return point[1] <= value
+
+            def intersection(start, end):
+                if boundary in ("left", "right"):
+                    fraction = (value - start[0]) / (end[0] - start[0])
+                    return (value, start[1] + fraction * (end[1] - start[1]))
+                fraction = (value - start[1]) / (end[1] - start[1])
+                return (start[0] + fraction * (end[0] - start[0]), value)
+
+            clipped = []
+            previous = polygon[-1]
+            for point in polygon:
+                if inside(point):
+                    if not inside(previous):
+                        clipped.append(intersection(previous, point))
+                    clipped.append(point)
+                elif inside(previous):
+                    clipped.append(intersection(previous, point))
+                previous = point
+            polygon = clipped
+        return tuple(coord for point in polygon for coord in point)
+
+    def raise_render_layers(self):
+        self.canvas.tag_raise("vision_shadow")
+        self.canvas.tag_raise("player")
+        self.canvas.tag_raise("projectile")
+        self.canvas.tag_raise("hud")
+
+    def update_shadows(self, force=False):
+        created_items = False
         while len(self.shadow_items) < len(self.obstacles):
             self.shadow_items.append(
                 self.canvas.create_polygon(
@@ -728,19 +776,31 @@ class Battlefield:
                     0,
                     0,
                     fill="#172019",
-                    stipple="gray50",
+                    stipple="gray25",
                     outline="",
                     tags="vision_shadow",
                 )
             )
+            created_items = True
+
+        if (
+            not force
+            and self.shadow_origin is not None
+            and math.hypot(
+                self.x - self.shadow_origin[0],
+                self.y - self.shadow_origin[1],
+            )
+            < SHADOW_UPDATE_DISTANCE
+        ):
+            return
 
         for item, obstacle in zip(self.shadow_items, self.obstacles):
-            self.canvas.coords(item, *self.obstacle_shadow_polygon(obstacle))
+            coords = self.obstacle_shadow_polygon(obstacle)
+            self.canvas.coords(item, *coords)
 
-        self.canvas.tag_raise("vision_shadow")
-        self.canvas.tag_raise("player")
-        self.canvas.tag_raise("projectile")
-        self.canvas.tag_raise("hud")
+        self.shadow_origin = (self.x, self.y)
+        if created_items or force:
+            self.raise_render_layers()
 
     def navigation_cell(self, x, y):
         columns = max(1, math.ceil(self.width / NAV_CELL_SIZE))
