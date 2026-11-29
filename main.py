@@ -353,6 +353,9 @@ class Battlefield:
         self.player_health = UNIT_MAX_HEALTH
         self.keys_down = set()
         self.last_frame = time.perf_counter()
+        self.fps_last_update = self.last_frame
+        self.fps_frame_count = 0
+        self.fps_value = 0.0
         self.projectiles = []
         self.last_shot = -PROJECTILE_COOLDOWN
         self.unit_items = {}
@@ -486,6 +489,8 @@ class Battlefield:
         self.update_shadows(force=True)
 
     def draw_terrain(self):
+        if hasattr(self, "fps_item"):
+            self.canvas.delete(self.fps_item)
         for zone in self.terrain_zones:
             patch_width = zone["width"]
             patch_height = zone["height"]
@@ -518,6 +523,15 @@ class Battlefield:
             fill="#edf2df",
             font=("TkDefaultFont", 12, "bold"),
             tags="terrain",
+        )
+        self.fps_item = self.canvas.create_text(
+            16,
+            40,
+            anchor="nw",
+            text="FPS: --",
+            fill="#edf2df",
+            font=("TkDefaultFont", 11, "bold"),
+            tags="hud",
         )
 
     def create_terrain_zones(self):
@@ -1022,13 +1036,17 @@ class Battlefield:
 
     def draw_bots(self):
         for bot in self.bots:
+            tag = self.bot_canvas_tag(bot)
+            if not self.segment_is_clear(self.x, self.y, bot.x, bot.y):
+                self.hide_unit(tag)
+                continue
             self.draw_unit(
                 bot.x,
                 bot.y,
                 bot.angle,
                 bot.team,
                 bot.class_name,
-                self.bot_canvas_tag(bot),
+                tag,
                 bot.health,
             )
 
@@ -1360,6 +1378,13 @@ class Battlefield:
         now = time.perf_counter()
         elapsed = min(now - self.last_frame, 0.05)
         self.last_frame = now
+        self.fps_frame_count += 1
+        fps_elapsed = now - self.fps_last_update
+        if fps_elapsed >= 0.5:
+            self.fps_value = self.fps_frame_count / fps_elapsed
+            self.fps_frame_count = 0
+            self.fps_last_update = now
+            self.canvas.itemconfigure(self.fps_item, text=f"FPS: {self.fps_value:.0f}")
 
         if self.player_health > 0:
             if "a" in self.keys_down:
