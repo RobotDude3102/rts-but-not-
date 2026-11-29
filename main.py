@@ -233,6 +233,10 @@ class Battlefield:
         self.last_frame = time.perf_counter()
         self.projectiles = []
         self.last_shot = -PROJECTILE_COOLDOWN
+        self.unit_items = {}
+        self.unit_item_coords = {}
+        self.unit_item_options = {}
+        self.visible_unit_items = {}
         self.bots = [
             Bot(
                 "Team 2",
@@ -374,14 +378,36 @@ class Battlefield:
             y + local_x * sin_angle + local_y * cos_angle,
         )
 
-    def unit_polygon(self, points, fill, outline, x, y, angle, tag):
+    def draw_canvas_item(self, tag, name, kind, coords, **options):
+        coords = tuple(coords)
+        items = self.unit_items.setdefault(tag, {})
+        item_coords = self.unit_item_coords.setdefault(tag, {})
+        item_options = self.unit_item_options.setdefault(tag, {})
+        item = items.get(name)
+        desired_options = {**options, "state": tk.NORMAL}
+        if item is None:
+            create_item = getattr(self.canvas, f"create_{kind}")
+            item = create_item(*coords, tags=(tag,), **options)
+            items[name] = item
+            item_coords[name] = coords
+            item_options[name] = desired_options
+        else:
+            if item_coords[name] != coords:
+                self.canvas.coords(item, *coords)
+                item_coords[name] = coords
+            if item_options[name] != desired_options:
+                self.canvas.itemconfigure(item, **desired_options)
+                item_options[name] = desired_options
+        self.visible_unit_items[tag].add(name)
+
+    def unit_polygon(self, tag, name, points, fill, outline, x, y, angle):
         coords = [
             coord
             for point in points
             for coord in self.unit_point(x, y, angle, *point)
         ]
-        self.canvas.create_polygon(
-            *coords, fill=fill, outline=outline, width=1, tags=tag
+        self.draw_canvas_item(
+            tag, name, "polygon", coords, fill=fill, outline=outline, width=1
         )
 
     def draw_player(self):
@@ -395,111 +421,151 @@ class Battlefield:
         )
 
     def draw_bots(self):
-        self.canvas.delete("bot")
-        for bot in self.bots:
+        for index, bot in enumerate(self.bots):
             self.draw_unit(
-                bot.x, bot.y, bot.angle, bot.team, bot.class_name, "bot"
+                bot.x, bot.y, bot.angle, bot.team, bot.class_name, f"bot-{index}"
             )
 
     def draw_unit(self, x, y, angle, team, class_name, tag):
+        self.visible_unit_items[tag] = set()
         palette = TEAM_PALETTES[team]
         shape = CLASS_SHAPES[class_name]
         shadow_width, shadow_height = shape["shadow"]
-        self.canvas.create_oval(
-            x - shadow_width,
-            y - shadow_height,
-            x + shadow_width,
-            y + shadow_height,
+        self.draw_canvas_item(
+            tag,
+            "shadow",
+            "oval",
+            (
+                x - shadow_width,
+                y - shadow_height,
+                x + shadow_width,
+                y + shadow_height,
+            ),
             fill=palette["shadow"],
             outline="",
-            tags=tag,
         )
-        self.canvas.create_oval(
-            x - 20,
-            y - 20,
-            x + 20,
-            y + 20,
+        self.draw_canvas_item(
+            tag,
+            "ring",
+            "oval",
+            (x - 20, y - 20, x + 20, y + 20),
             outline=palette["ring"],
             width=1,
-            tags=tag,
         )
 
-        for track in shape["tracks"]:
+        for index, track in enumerate(shape["tracks"]):
             self.unit_polygon(
-                track, palette["track"], palette["track_outline"], x, y, angle, tag
+                tag, f"track-{index}", track, palette["track"],
+                palette["track_outline"], x, y, angle
             )
         self.unit_polygon(
-            shape["side"], palette["side"], palette["outline"], x, y, angle, tag
+            tag,
+            "side",
+            shape["side"],
+            palette["side"],
+            palette["outline"],
+            x,
+            y,
+            angle,
         )
         self.unit_polygon(
-            shape["body"], palette["body"], palette["outline"], x, y, angle, tag
+            tag,
+            "body",
+            shape["body"],
+            palette["body"],
+            palette["outline"],
+            x,
+            y,
+            angle,
         )
-        for detail in shape["details"]:
+        for index, detail in enumerate(shape["details"]):
             self.unit_polygon(
+                tag,
+                f"detail-{index}",
                 detail,
                 palette["detail"],
                 palette["detail_outline"],
                 x,
                 y,
                 angle,
-                tag,
             )
 
         gun_start = self.unit_point(x, y, angle, 5, 0)
         gun_end = self.unit_point(x, y, angle, shape["gun_end"], 0)
         barrel_end = self.unit_point(x, y, angle, shape["barrel_end"], 0)
-        self.canvas.create_line(
-            *gun_start,
-            *gun_end,
+        self.draw_canvas_item(
+            tag,
+            "gun",
+            "line",
+            (*gun_start, *gun_end),
             fill=palette["gun"],
             width=shape["gun_width"],
             capstyle=tk.ROUND,
-            tags=tag,
         )
-        self.canvas.create_line(
-            *gun_end,
-            *barrel_end,
+        self.draw_canvas_item(
+            tag,
+            "barrel",
+            "line",
+            (*gun_end, *barrel_end),
             fill=palette["track_outline"],
             width=2,
-            tags=tag,
         )
 
         helmet_x, helmet_y = self.unit_point(x, y, angle, 5, 0)
         helmet_radius = shape["helmet_radius"]
-        self.canvas.create_oval(
-            helmet_x - helmet_radius,
-            helmet_y - helmet_radius,
-            helmet_x + helmet_radius,
-            helmet_y + helmet_radius,
+        self.draw_canvas_item(
+            tag,
+            "helmet",
+            "oval",
+            (
+                helmet_x - helmet_radius,
+                helmet_y - helmet_radius,
+                helmet_x + helmet_radius,
+                helmet_y + helmet_radius,
+            ),
             fill=palette["helmet"],
             outline=palette["outline"],
             width=1,
-            tags=tag,
         )
         if class_name == "medic":
             center_x, center_y = self.unit_point(x, y, angle, -4, 0)
-            for start, end in (
-                ((center_x - 3, center_y), (center_x + 3, center_y)),
-                ((center_x, center_y - 3), (center_x, center_y + 3)),
+            for name, start, end in (
+                (
+                    "medic-mark-horizontal",
+                    (center_x - 3, center_y),
+                    (center_x + 3, center_y),
+                ),
+                (
+                    "medic-mark-vertical",
+                    (center_x, center_y - 3),
+                    (center_x, center_y + 3),
+                ),
             ):
-                self.canvas.create_line(
-                    *start,
-                    *end,
+                self.draw_canvas_item(
+                    tag,
+                    name,
+                    "line",
+                    (*start, *end),
                     fill=palette["mark"],
                     width=1.5,
-                    tags=tag,
                 )
         else:
             patch_x, patch_y = self.unit_point(x, y, angle, -4, 0)
-            self.canvas.create_oval(
-                patch_x - 2,
-                patch_y - 2,
-                patch_x + 2,
-                patch_y + 2,
+            self.draw_canvas_item(
+                tag,
+                "mark",
+                "oval",
+                (patch_x - 2, patch_y - 2, patch_x + 2, patch_y + 2),
                 fill=palette["mark"],
                 outline="",
-                tags=tag,
             )
+
+        visible_items = self.visible_unit_items[tag]
+        for name, item in self.unit_items[tag].items():
+            options = self.unit_item_options[tag][name]
+            if name not in visible_items and options["state"] != tk.HIDDEN:
+                self.canvas.itemconfigure(item, state=tk.HIDDEN)
+                options["state"] = tk.HIDDEN
 
     def shoot(self, now):
         if now - self.last_shot < PROJECTILE_COOLDOWN:
